@@ -10,6 +10,7 @@ static const uint8_t ap[6] = {2, 2, 3, 4, 5, 6};
 
 struct model {
 	struct mt_bus bus;
+	unsigned aborts, beacon_enables;
 	unsigned calls, fail, bytes, blocks, downloads, power, writes;
 	int warm, ready, acquired, released, skip, timeout, qsel, badchip;
 };
@@ -101,6 +102,19 @@ msg(void *arg, unsigned id, const void *data, size_t len, int wait)
 		m->bus.streams = 2;
 		memcpy(m->bus.mac, ap, 6);
 		break;
+	case MT_CE | 0x17:
+		assert(!wait && len == 4 && !mt32(p));
+		m->aborts++;
+		break;
+	case MT_CE | 0x0a:
+		assert(!wait && len == 68);
+		if (p[4] == 2) {
+			assert(m->aborts && mt32(p+12) == 0x800 && p[16] == 2);
+			m->beacon_enables++;
+		} else {
+			assert(p[4] == 1);
+		}
+		break;
 	case MT_CE | 0x5d:
 		assert(!wait && len == 44U + p[4]*162U);
 		assert(p[5] == 1 && p[8] == 'U' && p[9] == 'S');
@@ -156,6 +170,7 @@ test_model(void)
 	init(&m);
 	assert(run(&m) == 0 && m.released == 1 && !m.qsel);
 	assert(m.downloads == 5 && m.bytes == 92032+791648-0x15960);
+	assert(m.aborts == 1 && m.beacon_enables == MT_NCHAN);
 	unsigned count = m.calls;
 	printf("Cold start, scan and association model: %u operations, %u blocks\n",
 	    count, m.blocks);

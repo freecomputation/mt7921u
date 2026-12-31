@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - 'src/**'
+      - 'tests/**'
       - 'tools/cross.sh'
       - 'tools/overlay.sh'
       - '.github/workflows/kernel.yml'
@@ -23,6 +24,11 @@ jobs:
           CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -no-pie" tests/run.sh
       - name: Build probe and station kernels
         run: tools/cross.sh "$RUNNER_TEMP/netbsd"
+      - name: Boot instrumented kernel and verify synthetic Wi-Fi scan in QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 seabios
+          sh tests/vm-scan.sh "$RUNNER_TEMP/netbsd"
       - uses: actions/upload-artifact@v4
         with:
           name: mt7921u-11.1-amd64-test-kit

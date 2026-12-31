@@ -45,6 +45,8 @@ struct mt_softc {
 	struct mbuf *rxhead, *rxtail;
 	unsigned queued, seq, waiting, generation;
 	unsigned scan_start;
+	unsigned rx_usb_bad, rx_other, rx_desc_bad, rx_large, rx_input;
+	unsigned rx_beacons, rx_probes;
 	unsigned rx_events, rx_frames, tx_frames, rx_bad, stalls;
 	int beacon_loss, pmf;
 	int response, dying, registered, running, fatal;
@@ -371,8 +373,16 @@ mt_receive(struct mt_softc *sc, const uint8_t *p, size_t n)
 	}
 	if (!sc->running || sc->queued >= MT_RXQ)
 		return;
+	if (mt_type(p) != 2 && mt_type(p) != 8) {
+		sc->rx_other++;
+		return;
+	}
 	off = mt_rxoff(p, n, &rssi);
 	if (!off || n-off > MCLBYTES-4) {
+		if (!off)
+			sc->rx_desc_bad++;
+		else
+			sc->rx_large++;
 		sc->rx_bad++;
 		return;
 	}
@@ -413,8 +423,10 @@ mt_rxeof(struct usbd_xfer *x, void *arg, usbd_status status)
 		usbd_get_xfer_status(x, NULL, NULL, &n, NULL);
 		if (n >= 4 && n <= MT_RXMAX && mt16(p) >= 4 && mt16(p) <= n)
 			mt_receive(sc, p, mt16(p));
-		else
+		else {
+			sc->rx_usb_bad++;
 			sc->rx_bad++;
+		}
 	} else if (status == USBD_STALLED && ++sc->stalls <= 3)
 		usbd_clear_endpoint_stall_async(sc->pipe[x == sc->xfer[0] ? 0 : 1]);
 	else
@@ -526,7 +538,7 @@ mt_ioctl(struct ifnet *ifp, u_long cmd, void *data)
 }
 
 static void
-mt_register(struct mt_softc *sc)
+mt_register(struct mt_softc *sc, const char *name)
 {
 	struct ifnet *ifp = &sc->ec.ec_if;
 	struct ieee80211com *ic = &sc->ic;
@@ -554,7 +566,7 @@ mt_register(struct mt_softc *sc)
 	ifp->if_ioctl = mt_ioctl;
 	ifp->if_watchdog = mt_watchdog;
 	IFQ_SET_READY(&ifp->if_snd);
-	strlcpy(ifp->if_xname, device_xname(sc->dev), IFNAMSIZ);
+	strlcpy(ifp->if_xname, name, IFNAMSIZ);
 	if_initialize(ifp);
 	ieee80211_ifattach(ic);
 	sc->newstate = ic->ic_newstate;
@@ -564,7 +576,7 @@ mt_register(struct mt_softc *sc)
 	    &sc->media_lock);
 	if_register(ifp);
 	sc->registered = 1;
-	aprint_normal_dev(sc->dev, "firmware ready, %u streams, US channels 1-11\n",
+	if_printf(ifp, "firmware ready, %u streams, US channels 1-11\n",
 	    sc->bus.streams);
 }
 
@@ -591,6 +603,11 @@ mt_transition(struct mt_softc *sc)
 	if (sc->ec.ec_if.if_flags & IFF_DEBUG)
 		aprint_normal_dev(sc->dev, "state %d -> %d chan %u rx %u tx %u rejected %u\n",
 		    ic->ic_state, state, ch, sc->rx_frames, sc->tx_frames, sc->rx_bad);
+	if ((sc->ec.ec_if.if_flags & IFF_DEBUG) && ch == 1 &&
+	    state == IEEE80211_S_SCAN)
+		if_printf(&sc->ec.ec_if, "rxdiag usb %u other %u desc %u large %u input %u beacon %u probe %u\n",
+		    sc->rx_usb_bad, sc->rx_other, sc->rx_desc_bad, sc->rx_large,
+		    sc->rx_input, sc->rx_beacons, sc->rx_probes);
 	if (state <= IEEE80211_S_AUTH && sc->linked) {
 		TRY(mt_station(&sc->bus, sc->peer, 0, 0));
 		TRY(mt_bss(&sc->bus, NULL, 0, 1));
@@ -642,6 +659,11 @@ mt_input(struct mt_softc *sc, int discard)
 	ni = ieee80211_find_rxnode(ic, mtod(m, struct ieee80211_frame_min *));
 	if (ni) {
 		uint8_t rssi = *(mtod(m, uint8_t *) - 4);
+		sc->rx_input++;
+		if (*mtod(m, uint8_t *) == IEEE80211_FC0_SUBTYPE_BEACON)
+			sc->rx_beacons++;
+		if (*mtod(m, uint8_t *) == IEEE80211_FC0_SUBTYPE_PROBE_RESP)
+			sc->rx_probes++;
 		ieee80211_input(ic, m, ni, rssi, 0);
 		ieee80211_free_node(ni);
 	} else
@@ -763,7 +785,7 @@ mt_worker(void *arg)
 	if (!err && sc->fatal)
 		err = sc->fatal;
 	if (!err && !sc->dying && !sc->fatal) {
-		mt_register(sc);
+		mt_register(sc, device_xname(sc->dev));
 		err = mt_service(sc);
 	}
 	if (err && !sc->dying) {

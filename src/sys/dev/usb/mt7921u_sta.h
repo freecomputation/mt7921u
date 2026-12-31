@@ -127,6 +127,15 @@ mt_channel(struct mt_bus *b, unsigned channel, int scan)
 	/* Let the firmware admit other BSS traffic only while scanning. */
 	filter[4] = 1;
 	put32(filter+8, scan ? 0x80000040U : 0x80000000U);
+	TRY(b->msg(b->cookie, MT_CE | 0x0a, filter, sizeof(filter), 0));
+	if (!scan)
+		return 0;
+	/* Firmware handles beacon suppression separately from OTHER_BSS.
+	 * Mode 2 updates individual RFCR bits. Clear DROP_OTHER_BEACON. */
+	memset(filter, 0, sizeof(filter));
+	filter[4] = 2;
+	put32(filter+12, 1U << 11);
+	filter[16] = 2;
 	return b->msg(b->cookie, MT_CE | 0x0a, filter, sizeof(filter), 0);
 }
 
@@ -135,7 +144,7 @@ mt_radio(struct mt_bus *b, int on)
 {
 	uint8_t enable[4] = {0}, dev[16] = {0}, edca[44] = {0};
 	uint8_t domain[12+8*MT_NCHAN] = {'U','S',0,0,1,1,1,0,MT_NCHAN};
-	uint8_t power[44+4*162];
+	uint8_t power[44+4*162], abort_pm[4] = {0};
 	unsigned ch, i, count;
 	b->stage = "station setup";
 	mt_tlv(dev+4, 0, 12);
@@ -168,6 +177,8 @@ mt_radio(struct mt_bus *b, int on)
 	}
 	TRY(mt_send(b, MT_UNI | 1, dev, sizeof(dev)));
 	TRY(mt_bss(b, NULL, 0, 1));
+	/* Leave firmware BSS power management before host scanning. */
+	TRY(b->msg(b->cookie, MT_CE | 0x17, abort_pm, sizeof(abort_pm), 0));
 	for (i = 0; i < 4; i++) {
 		put16(edca+10*i, 5);
 		put16(edca+10*i+2, 10);
