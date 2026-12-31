@@ -79,6 +79,80 @@ vm_tx(struct mt_softc *sc)
 	splx(s);
 }
 
+/* Consume the real management queue without a USB radio. */
+static void
+vm_probe(struct mt_softc *sc)
+{
+	struct ieee80211com *ic = &sc->ic;
+	struct ieee80211_node *ni;
+	struct mbuf *m;
+	uint8_t h[30];
+	int s = splnet();
+
+	IF_DEQUEUE(&ic->ic_mgtq, m);
+	if (!m || m->m_pkthdr.len < (int)sizeof(h) || !IF_IS_EMPTY(&ic->ic_mgtq))
+		panic("MTVM probe queue");
+	ni = M_GETCTX(m, struct ieee80211_node *);
+	M_CLEARCTX(m);
+	m_copydata(m, 0, sizeof(h), h);
+	if (ni != ic->ic_bss || h[0] != IEEE80211_FC0_SUBTYPE_PROBE_REQ ||
+	    memcmp(h+4, ni->ni_bssid, 6) || memcmp(h+10, sc->bus.mac, 6) ||
+	    memcmp(h+16, ni->ni_bssid, 6) || h[24] || h[25] != 4 ||
+	    memcmp(h+26, "mtvm", 4))
+		panic("MTVM directed probe");
+	m_freem(m);
+	ieee80211_free_node(ni);
+	splx(s);
+}
+
+static void
+vm_loss(struct mt_softc *sc, unsigned now, int unified)
+{
+	uint8_t e[40] = {0};
+	put32(e, (7U << 27) | sizeof(e));
+	e[28] = unified ? 0x0c : 0x13;
+	e[30] = unified ? 4 : 0;
+	mt_receive(sc, e, sizeof(e));
+	mt_check_link(sc, now);
+}
+
+static void
+vm_recover(struct mt_softc *sc, uint8_t *record, size_t len)
+{
+	struct ieee80211com *ic = &sc->ic;
+	uint8_t *f = record+32;
+	unsigned i, now = 10;
+	uint8_t event[40] = {0};
+
+	put32(event, (7U << 27) | sizeof(event));
+	event[28] = 0x13;
+	mt_receive(sc, event, 36);
+	event[36] = 1;
+	mt_receive(sc, event, sizeof(event));
+	if (sc->beacon_loss)
+		panic("MTVM short or foreign loss event");
+	for (i = 0; i < 256; i++, now += 3*hz) {
+		vm_loss(sc, now, i & 1);
+		vm_loss(sc, now+1, 0);
+		vm_probe(sc);
+		if (!sc->checking || sc->pending || ic->ic_bmiss_count != 1)
+			panic("MTVM premature rescan");
+		f[0] = (i & 1) ? 0x50 : 0x80;
+		put16(f+22, (i+3)<<4);
+		if (i & 1)
+			memcpy(f+4, sc->bus.mac, 6);
+		else
+			memset(f+4, 0xff, 6);
+		mt_receive(sc, record, len);
+		if (!mt_input(sc, 0))
+			panic("MTVM missing response");
+		mt_check_link(sc, now+2*hz);
+		if (sc->checking || sc->pending || ic->ic_bmiss_count)
+			panic("MTVM dropped responsive AP");
+	}
+	printf("MTVM 256 beacon/probe recoveries passed\n");
+}
+
 void mt_vm_test(void);
 void
 mt_vm_test(void)
@@ -184,6 +258,13 @@ mt_vm_test(void)
 	ic->ic_state = IEEE80211_S_RUN;
 	memcpy(ic->ic_bss->ni_bssid, f+10, 6);
 	test.scanning = 0;
+	ic->ic_bss->ni_associd = 0xc001;
+	ic->ic_bss->ni_chan = ic->ic_curchan;
+	ic->ic_bss->ni_esslen = 4;
+	memcpy(ic->ic_bss->ni_essid, "mtvm", 4);
+	vm_recover(&test, record, sizeof(record));
+	vm_loss(&test, 10, 0);
+	vm_probe(&test);
 	memset(f, 0, 36);
 	put32(record, (2U << 27) | (32+36));
 	f[0] = 0x08;
@@ -191,7 +272,7 @@ mt_vm_test(void)
 	memcpy(f+4, test.bus.mac, 6);
 	memcpy(f+10, ic->ic_bss->ni_bssid, 6);
 	memcpy(f+16, f+10, 6);
-	f[22] = 32;
+	put16(f+22, 300 << 4);
 	memcpy(f+24, "\xaa\xaa\x03\x00\x00\x00\x88\x8e\x02\x01\x00\x00", 12);
 	mt_receive(&test, record, 32+36);
 	if (!mt_input(&test, 0))
@@ -200,6 +281,29 @@ mt_vm_test(void)
 		(void)tsleep(&test, PWAIT, "mtvmrx", MAX(1, hz/50));
 	if (vm_delivered != 1)
 		panic("MTVM EAPOL delivery");
+	mt_check_link(&test, 10+2*hz);
+	if (test.pending || test.checking || ic->ic_bmiss_count)
+		panic("MTVM ignored accepted data");
 	vm_tx(&test);
+	/* Across tick wrap, unrelated traffic must not save a lost AP.
+	 * A burst of duplicate events must not postpone the deadline. */
+	vm_loss(&test, 0U-hz, 1);
+	vm_probe(&test);
+	f[15] ^= 1;
+	mt_receive(&test, record, 32+36);
+	if (!mt_input(&test, 0))
+		panic("MTVM wrong AP input");
+	for (i = 0; i < 1024; i++)
+		vm_loss(&test, hz-1, i & 1);
+	if (test.pending || !test.checking || !IF_IS_EMPTY(&ic->ic_mgtq))
+		panic("MTVM duplicate burst");
+	mt_check_link(&test, hz);
+	if (!test.pending || test.target != IEEE80211_S_SCAN || test.checking)
+		panic("MTVM silent AP recovery");
+	vm_loss(&test, hz+1, 0);
+	if (test.beacon_loss || test.checking || mt_transition(&test) ||
+	    ic->ic_state != IEEE80211_S_SCAN)
+		panic("MTVM rescan");
+	printf("MTVM link recovery passed\n");
 	printf("MTVM PASS: beacon, queued EAPOL and split TX header\n");
 }

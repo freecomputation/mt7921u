@@ -50,7 +50,8 @@ struct mt_softc {
 	unsigned rx_usb_bad, rx_other, rx_desc_bad, rx_large, rx_input;
 	unsigned rx_beacons, rx_probes;
 	unsigned rx_events, rx_frames, tx_frames, rx_bad, stalls;
-	int beacon_loss, pmf;
+	int beacon_loss, checking, pmf;
+	unsigned check_start, check_data;
 	int response, dying, registered, running, fatal;
 	int pending, arg, scanning, linked;
 	enum ieee80211_state target;
@@ -356,8 +357,14 @@ mt_receive(struct mt_softc *sc, const uint8_t *p, size_t n)
 		}
 		if (n >= 36 && (p[28] == 0x13 ||
 		    ((p[30] & 4) && p[28] == 0x0c))) {
-			sc->beacon_loss = 1;
-			wakeup(sc);
+			/* Only BSS 0 exists. Never carry a scan or join event
+			 * into a later association. Both event headers start
+			 * with a BSS index and have at least four bytes. */
+			if (n >= 40 && p[36] == 0 && !sc->pending &&
+			    sc->ic.ic_state == IEEE80211_S_RUN) {
+				sc->beacon_loss = 1;
+				wakeup(sc);
+			}
 			return;
 		}
 		if (n >= 36 && (p[28] == 0xf0 ||
@@ -481,6 +488,12 @@ static int
 mt_state(struct ieee80211com *ic, enum ieee80211_state state, int arg)
 {
 	struct mt_softc *sc = ic->ic_ifp->if_softc;
+	if (ic->ic_state == IEEE80211_S_RUN &&
+	    (ic->ic_ifp->if_flags & IFF_DEBUG))
+		if_printf(ic->ic_ifp, "linkdiag RUN -> %d arg %d deauth %u disassoc %u\n",
+		    (int)state, arg, ic->ic_stats.is_rx_deauth,
+		    ic->ic_stats.is_rx_disassoc);
+	sc->checking = sc->beacon_loss = ic->ic_bmiss_count = 0;
 	sc->generation++;
 	sc->scanning = 0;
 	sc->target = state;
@@ -498,6 +511,7 @@ mt_stop(struct ifnet *ifp, int disable)
 	ifp->if_timer = 0;
 	sc->generation++;
 	sc->pending = sc->scanning = 0;
+	sc->checking = sc->beacon_loss = sc->ic.ic_bmiss_count = 0;
 	if (sc->ic.ic_state != IEEE80211_S_INIT)
 		(void)sc->newstate(&sc->ic, IEEE80211_S_INIT, -1);
 	wakeup(sc);
@@ -555,8 +569,11 @@ mt_ioctl(struct ifnet *ifp, u_long cmd, void *data)
 		err = ieee80211_ioctl(&sc->ic, cmd, data);
 		break;
 	}
-	if (err == ENETRESET)
+	if (err == ENETRESET) {
+		if (sc->ic.ic_state == IEEE80211_S_RUN && (ifp->if_flags & IFF_DEBUG))
+			if_printf(ifp, "linkdiag ioctl %#lx reset\n", cmd);
 		err = (ifp->if_flags & IFF_RUNNING) ? mt_init(ifp) : 0;
+	}
 	splx(s);
 	return err;
 }
@@ -813,6 +830,46 @@ done:
 	return 1;
 }
 
+/* One MCU report is a hint. NetBSD probes the current AP on the
+ * first miss and rescans on the second. Its receive path clears the
+ * miss count for a valid beacon/probe response. Accepted data also
+ * proves reachability when firmware filters management traffic.
+ * Run only in worker context. Duplicates cannot shorten or extend
+ * the response window, and a single loss event still has a deadline. */
+static void
+mt_check_link(struct mt_softc *sc, unsigned now)
+{
+	struct ieee80211com *ic = &sc->ic;
+	int s = splnet();
+	int report = sc->beacon_loss;
+	const char *msg = NULL;
+
+	sc->beacon_loss = 0;
+	if (sc->pending || ic->ic_state != IEEE80211_S_RUN ||
+	    (ic->ic_flags & IEEE80211_F_SCAN)) {
+		sc->checking = ic->ic_bmiss_count = 0;
+	} else if (sc->checking) {
+		if (!ic->ic_bmiss_count ||
+		    ic->ic_bss->ni_stats.ns_rx_data != sc->check_data) {
+			sc->checking = ic->ic_bmiss_count = 0;
+			msg = "AP responded";
+		} else if (now - sc->check_start >= 2U * hz) {
+			sc->check_start = now;
+			msg = "AP silent after probe";
+			ieee80211_beacon_miss(ic);
+		}
+	} else if (report) {
+		sc->check_data = ic->ic_bss->ni_stats.ns_rx_data;
+		sc->check_start = now;
+		sc->checking = 1;
+		msg = "firmware beacon miss, probing AP";
+		ieee80211_beacon_miss(ic);
+	}
+	if (msg && (ic->ic_ifp->if_flags & IFF_DEBUG))
+		if_printf(ic->ic_ifp, "linkdiag %s\n", msg);
+	splx(s);
+}
+
 static int
 mt_service(struct mt_softc *sc)
 {
@@ -832,11 +889,8 @@ mt_service(struct mt_softc *sc)
 			sc->running = active;
 			continue;
 		}
-		if (sc->beacon_loss) {
-			sc->beacon_loss = 0;
-			if (active && !sc->pending && sc->ic.ic_state == IEEE80211_S_RUN)
-				mt_state(&sc->ic, IEEE80211_S_SCAN, -1);
-		}
+		if (active && (sc->beacon_loss || sc->checking))
+			mt_check_link(sc, getticks());
 		if (active && sc->pending) {
 			TRY(mt_transition(sc));
 			continue;
