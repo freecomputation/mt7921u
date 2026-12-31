@@ -200,11 +200,13 @@ mt_boot(struct mt_bus *b, const struct mt_region r[5])
 	TRY(mt_dma(b));
 	TRY(mt_mod(b, 0, MT_QSEL, 0, 8));
 	err = mt_download(b, r);
+	if (!err) {
+		b->stage = "NIC capabilities";
+		err = mt_send(b, MT_CAP, NULL, 0);
+	}
 	clear = mt_mod(b, 0, MT_QSEL, 8, 0);
 	if (err || clear)
 		return err ? err : clear;
-	b->stage = "NIC capabilities";
-	TRY(mt_send(b, MT_CAP, NULL, 0));
 	b->stage = "factory calibration";
 	TRY(mt_send(b, MT_EXT(0x21), efuse, 4));
 	b->stage = "MAC setup";

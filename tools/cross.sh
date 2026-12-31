@@ -19,4 +19,12 @@ sh build.sh -U -O "$work/obj" -T "$work/tools" -m amd64 -j "${JOBS:-4}" tools ke
 cp "$KERNOBJDIR/MT7921UPROBE/netbsd" "$work/out/netbsd.mt7921u-probe"
 cp "$KERNOBJDIR/MT7921U/netbsd" "$work/out/netbsd.mt7921u"
 cd "$work/out"
+cp -R "$root/firmware" .
+mkdir tools
+cp "$root/tools/install-firmware.sh" tools/
+printf "%s\n" "${GITHUB_SHA:-local}" >REVISION
+for k in netbsd.mt7921u netbsd.mt7921u-probe; do
+    file "$k" | grep -E "ELF 64-bit.*x86-64"
+    strings "$k" | grep -q "read-only probe passed"
+done
 sha256sum netbsd.* >SHA256

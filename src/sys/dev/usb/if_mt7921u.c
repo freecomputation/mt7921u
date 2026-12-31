@@ -26,7 +26,6 @@
 
 #define MT_RXMAX 16384
 #define MT_RXQ 32
-#define MT_PROBE 1
 #define MT_US 2
 
 struct mt_softc {
@@ -45,6 +44,8 @@ struct mt_softc {
 	struct mbuf *rxhead, *rxtail;
 	unsigned queued, seq, waiting, generation;
 	unsigned scan_start;
+	unsigned rx_events, rx_frames, tx_frames, rx_bad, stalls;
+	int beacon_loss, pmf;
 	int response, dying, registered, running, fatal;
 	int pending, arg, scanning, linked;
 	enum ieee80211_state target;
@@ -161,6 +162,7 @@ mt_attach(device_t parent, device_t self, void *aux)
 		aprint_error_dev(self, "identity check failed (%d)\n", error);
 		return;
 	}
+	sc->pmf = pmf_device_register(self, NULL, NULL);
 	if (device_cfdata(self)->cf_flags != MT_US) {
 		aprint_normal_dev(self, "read-only probe passed\n");
 		return;
@@ -333,6 +335,20 @@ mt_receive(struct mt_softc *sc, const uint8_t *p, size_t n)
 	int result;
 
 	if (mt_type(p) == 7) {
+		sc->rx_events++;
+		if (n >= 36 && (p[28] == 0x13 ||
+		    ((p[30] & 4) && p[28] == 0x0c))) {
+			sc->beacon_loss = 1;
+			wakeup(sc);
+			return;
+		}
+		if (n >= 36 && (p[28] == 0xf0 ||
+		    ((p[30] & 4) && p[28] == 0x0a))) {
+			sc->fatal = EIO;
+			wakeup(sc);
+			wakeup(&sc->response);
+			return;
+		}
 		if (!sc->waiting)
 			return;
 		result = mt_reply(p, n, sc->waiting, sc->seq);
@@ -352,8 +368,11 @@ mt_receive(struct mt_softc *sc, const uint8_t *p, size_t n)
 	if (!sc->running || sc->queued >= MT_RXQ)
 		return;
 	off = mt_rxoff(p, n, &rssi);
-	if (!off || n-off > MCLBYTES-4)
+	if (!off || n-off > MCLBYTES-4) {
+		sc->rx_bad++;
 		return;
+	}
+	sc->rx_frames++;
 	MGETHDR(m, M_DONTWAIT, MT_DATA);
 	if (!m)
 		return;
@@ -388,9 +407,11 @@ mt_rxeof(struct usbd_xfer *x, void *arg, usbd_status status)
 		return;
 	if (status == USBD_NORMAL_COMPLETION) {
 		usbd_get_xfer_status(x, NULL, NULL, &n, NULL);
-		if (n >= 4 && mt16(p) >= 4 && mt16(p) <= n)
+		if (n >= 4 && n <= MT_RXMAX && mt16(p) >= 4 && mt16(p) <= n)
 			mt_receive(sc, p, mt16(p));
-	} else if (status == USBD_STALLED)
+		else
+			sc->rx_bad++;
+	} else if (status == USBD_STALLED && ++sc->stalls <= 3)
 		usbd_clear_endpoint_stall_async(sc->pipe[x == sc->xfer[0] ? 0 : 1]);
 	else
 		sc->fatal = EIO;
@@ -563,6 +584,9 @@ mt_transition(struct mt_softc *sc)
 	memcpy(addr, ic->ic_bss->ni_bssid, 6);
 	splx(s);
 
+	if (sc->ifp.if_flags & IFF_DEBUG)
+		aprint_normal_dev(sc->dev, "state %d -> %d chan %u rx %u tx %u rejected %u\n",
+		    ic->ic_state, state, ch, sc->rx_frames, sc->tx_frames, sc->rx_bad);
 	if (state <= IEEE80211_S_AUTH && sc->linked) {
 		TRY(mt_station(&sc->bus, sc->peer, 0, 0));
 		TRY(mt_bss(&sc->bus, NULL, 0, 1));
@@ -673,9 +697,10 @@ done:
 	if (m)
 		m_freem(m);
 	splx(s);
-	if (n && !mt_out(sc, x, n))
+	if (n && !mt_out(sc, x, n)) {
+		sc->tx_frames++;
 		if_statinc(ifp, if_opackets);
-	else {
+	} else {
 		if_statinc(ifp, if_oerrors);
 		if (n)
 			sc->fatal = EIO;
@@ -699,6 +724,11 @@ mt_service(struct mt_softc *sc)
 			TRY(mt_radio(&sc->bus, active));
 			sc->running = active;
 			continue;
+		}
+		if (sc->beacon_loss) {
+			sc->beacon_loss = 0;
+			if (active && !sc->pending && sc->ic.ic_state == IEEE80211_S_RUN)
+				mt_state(&sc->ic, IEEE80211_S_SCAN, -1);
 		}
 		if (active && sc->pending) {
 			TRY(mt_transition(sc));
@@ -726,14 +756,16 @@ mt_worker(void *arg)
 {
 	struct mt_softc *sc = arg;
 	int err = mt_firmware(sc);
+	if (!err && sc->fatal)
+		err = sc->fatal;
 	if (!err && !sc->dying && !sc->fatal) {
 		mt_register(sc);
 		err = mt_service(sc);
 	}
 	if (err && !sc->dying) {
 		sc->fatal = err;
-		aprint_error_dev(sc->dev, "%s failed (%d), unplug and reconnect\n",
-		    sc->bus.stage, err);
+		aprint_error_dev(sc->dev, "%s failed (%d), events %u stalls %u, unplug and reconnect\n",
+		    sc->bus.stage, err, sc->rx_events, sc->stalls);
 		if (sc->registered)
 			mt_stop(&sc->ifp, 1);
 	}
@@ -764,6 +796,8 @@ static int
 mt_detach(device_t self, int flags)
 {
 	struct mt_softc *sc = device_private(self);
+	if (sc->pmf)
+		pmf_device_deregister(self);
 	mt_cancel(sc);
 	/* OUT and control waits have deadlines. Join before destroying the
 	 * transfers since the worker can still be opening a pipe. */

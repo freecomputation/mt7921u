@@ -129,7 +129,11 @@ mt_images(const uint8_t *p, size_t pn, const uint8_t *r, size_t rn,
 			out[i+1] = (struct mt_region){addr[i], len[i], r+off};
 		off += len[i]; /* final CLC region is not downloaded */
 	}
-	return off == rn - 236 ? 0 : EINVAL;
+	/* A separate 152-byte build record precedes the region table. */
+	if (rn - 236 - off != 152 || memcmp(r+off, "################", 16) ||
+	    mt32(r+off+16) != 116 || memcmp(tr-216, "################", 16))
+		return EINVAL;
+	return 0;
 }
 
 static inline size_t
@@ -223,7 +227,7 @@ mt_caps(const uint8_t *p, size_t n, uint8_t *mac, uint8_t *streams)
 			memcpy(mac, p, 6);
 			found |= 1;
 		} else if (type == 8) {
-			if (len < 5 || !p[4] || p[4] > 2)
+			if (len < 11 || !(p[10] & 1) || !p[4] || p[4] > 2)
 				return EINVAL;
 			*streams = p[4];
 			found |= 2;

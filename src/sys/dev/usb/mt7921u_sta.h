@@ -84,10 +84,28 @@ mt_station(struct mt_bus *b, const uint8_t *addr, unsigned aid, int enable)
 	return mt_send(b, MT_UNI | 3, msg, t-msg);
 }
 
+/* Conservative 2.4 GHz timing, long slots. Restore arbitration even
+ * on a failed access. The USB round trip exceeds the required settle time. */
+static inline int
+mt_timing(struct mt_bus *b)
+{
+	int err, restore;
+	TRY(mt_mod(b, 0, 0x820e3080, 0, 0x300));
+	err = mt_write(b, 0x820e4090, (48 << 16) | 231);
+	if (!err)
+		err = mt_write(b, 0x820e4094, (28 << 16) | 60);
+	if (!err)
+		err = mt_write(b, 0x820e40a4, (20 << 24) | (10 << 16) | (2 << 10) | 360);
+	if (!err)
+		err = mt_mod(b, 0, 0x820e2084, 0x3fff, 3);
+	restore = mt_mod(b, 0, 0x820e3080, 0x300, 0);
+	return err ? err : restore;
+}
+
 static inline int
 mt_channel(struct mt_bus *b, unsigned channel, int scan)
 {
-	uint8_t c[76] = {0}, rlm[20] = {0};
+	uint8_t c[76] = {0}, rlm[20] = {0}, filter[68] = {0};
 	if (channel < 1 || channel > MT_NCHAN || !b->streams || b->streams > 2)
 		return EINVAL;
 	b->stage = "channel";
@@ -105,8 +123,11 @@ mt_channel(struct mt_bus *b, unsigned channel, int scan)
 		rlm[13] = (1 << b->streams) - 1;
 		TRY(mt_send(b, MT_UNI | 2, rlm, sizeof(rlm)));
 	}
-	/* Accept neighboring beacons during scans, retain FCS filtering. */
-	return mt_mod(b, 0, 0x820e5000, 0x20fe0, scan ? 0x1000a : 0x7090a);
+	TRY(mt_timing(b));
+	/* Let the firmware admit other BSS traffic only while scanning. */
+	filter[4] = 1;
+	put32(filter+8, scan ? 0x80000040U : 0x80000000U);
+	return b->msg(b->cookie, MT_CE | 0x0a, filter, sizeof(filter), 0);
 }
 
 static inline int

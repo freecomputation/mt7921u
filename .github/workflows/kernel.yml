@@ -17,11 +17,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check firmware and test shared driver logic
+        run: |
+          tools/install-firmware.sh --check
+          CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -no-pie" tests/run.sh
       - name: Build probe and station kernels
         run: tools/cross.sh "$RUNNER_TEMP/netbsd"
       - uses: actions/upload-artifact@v4
         with:
-          name: netbsd-11.1-amd64-mt7921u
+          name: mt7921u-11.1-amd64-test-kit
           path: ${{ runner.temp }}/netbsd/out/
           if-no-files-found: error
           retention-days: 7
