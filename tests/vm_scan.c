@@ -25,6 +25,24 @@ vm_cmd(void *arg, unsigned cmd, const void *data, size_t len, int wait)
 	return 0;
 }
 
+/* Observe actual softint delivery after decapsulation. This hook is
+ * installed on the synthetic interface only. No real EAPOL credentials. */
+static volatile unsigned vm_delivered;
+static void
+vm_input(struct ifnet *ifp, struct mbuf *m)
+{
+	uint8_t frame[18];
+
+	if (m->m_pkthdr.len != sizeof(frame))
+		panic("MTVM decapsulated length");
+	m_copydata(m, 0, sizeof(frame), frame);
+	if (memcmp(frame, ((struct mt_softc *)ifp->if_softc)->bus.mac, 6) ||
+	    memcmp(frame+12, "\x88\x8e\x02\x01\x00\x00", 6))
+		panic("MTVM decapsulated EAPOL");
+	m_freem(m);
+	vm_delivered++;
+}
+
 void mt_vm_test(void);
 void
 mt_vm_test(void)
@@ -38,7 +56,7 @@ mt_vm_test(void)
 	uint8_t record[32+36+6+6+3] = {0};
 	uint8_t event[48] = {0};
 	uint8_t *f = record+32;
-	unsigned ch;
+	unsigned ch, i;
 	int s;
 
 	printf("MTVM start\n");
@@ -118,5 +136,33 @@ mt_vm_test(void)
 		panic("MTVM scan cache");
 	ieee80211_free_node(ni);
 	splx(s);
-	printf("MTVM PASS: synthetic beacon in NetBSD scan cache\n");
+	printf("MTVM beacon in NetBSD scan cache\n");
+
+	/* Model the post-association, pre-authorization receive path.
+	 * A FromDS frame with LLC/SNAP and a synthetic EAPOL-Start must
+	 * reach the Ethernet input callback via if_percpuq_softint. */
+	if (!ifp->if_percpuq)
+		panic("MTVM no data receive queue");
+	ifp->_if_input = vm_input;
+	ic->ic_flags &= ~(IEEE80211_F_SCAN | IEEE80211_F_ASCAN);
+	ic->ic_state = IEEE80211_S_RUN;
+	memcpy(ic->ic_bss->ni_bssid, f+10, 6);
+	test.scanning = 0;
+	memset(f, 0, 36);
+	put32(record, (2U << 27) | (32+36));
+	f[0] = 0x08;
+	f[1] = IEEE80211_FC1_DIR_FROMDS;
+	memcpy(f+4, test.bus.mac, 6);
+	memcpy(f+10, ic->ic_bss->ni_bssid, 6);
+	memcpy(f+16, f+10, 6);
+	f[22] = 32;
+	memcpy(f+24, "\xaa\xaa\x03\x00\x00\x00\x88\x8e\x02\x01\x00\x00", 12);
+	mt_receive(&test, record, 32+36);
+	if (!mt_input(&test, 0))
+		panic("MTVM EAPOL input");
+	for (i = 0; !vm_delivered && i < 100; i++)
+		(void)tsleep(&test, PWAIT, "mtvmrx", MAX(1, hz/50));
+	if (vm_delivered != 1)
+		panic("MTVM EAPOL delivery");
+	printf("MTVM PASS: beacon and queued EAPOL delivery\n");
 }

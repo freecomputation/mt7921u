@@ -598,6 +598,9 @@ mt_register(struct mt_softc *sc, const char *name)
 	mutex_init(&sc->media_lock, MUTEX_DEFAULT, IPL_SOFTUSB);
 	ieee80211_media_init_with_lock(ic, mt_media, ieee80211_media_status,
 	    &sc->media_lock);
+	/* net80211 delivers decapsulated data through this queue.  Publish
+	 * the interface only after allocation.  if_detach destroys it. */
+	ifp->if_percpuq = if_percpuq_create(ifp);
 	if_register(ifp);
 	sc->registered = 1;
 	if_printf(ifp, "firmware ready, %u streams, US channels 1-11\n",

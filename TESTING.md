@@ -16,7 +16,7 @@ With debug enabled, `dmesg | grep rxdiag | tail -4` summarizes receive records a
 
 ## 1. Prepare the offline kit
 
-First check `uname -srm`. The expected output is `NetBSD 11.1 amd64`. On a connected machine download the test artifact from the [kernel builds](https://github.com/freecomputation/mt7921u/actions/workflows/kernel.yml). Use the **mt7921u-11.1-amd64-test-kit** artifact from a successful run that passed the QEMU scan check. Avoid builds 1–3. GitHub may require sign-in. Extract it before transferring it by USB if your NetBSD computer has no unzip tool. Bring a copy of this guide with you.
+First check `uname -srm`. The expected output is `NetBSD 11.1 amd64`. On a connected machine download the test artifact from the [kernel builds](https://github.com/freecomputation/mt7921u/actions/workflows/kernel.yml). Use the **mt7921u-11.1-amd64-test-kit** artifact from a successful run that passed the QEMU queued EAPOL delivery check. Avoid builds 1–5. GitHub may require sign-in. Extract it before transferring it by USB if your NetBSD computer has no unzip tool. Bring a copy of this guide with you.
 
 If the artifact has expired, use the [native build instructions](README.md#build-from-source). Both methods produce a directory with two kernels, SHA256, firmware/ and tools/.
 

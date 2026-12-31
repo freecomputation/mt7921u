@@ -1,12 +1,12 @@
 # mt7921u(4)
 
-Experimental native NetBSD USB Wi-Fi driver for the **NETGEAR Nighthawk A8000** (MediaTek MT7921AU, USB ID `0846:9060`). The target is NetBSD 11.1 on amd64. Hardware testing has reached channel scanning. Association and data transfer remain unverified.
+Experimental native NetBSD USB Wi-Fi driver for the **NETGEAR Nighthawk A8000** (MediaTek MT7921AU, USB ID `0846:9060`). The target is NetBSD 11.1 on amd64. Hardware testing has reached association. WPA2 completion and IP connectivity remain unverified.
 
 **[Start with the two-stage test guide](TESTING.md)** · [Kernel builds](https://github.com/freecomputation/mt7921u/actions/workflows/kernel.yml) · [Source notes](SOURCES.md) · [Original plan](PLAN.md)
 
-**Do not run the station kernels from builds 1 or 2.** Interface activation froze a test machine. Build 3 corrected an overlap between Ethernet multicast state and the wireless interface pointer. On the physical A8000, the probe identified chip 0x7961 and the station kernel loaded firmware and scanned channels without reproducing that freeze. The scan list stayed empty. No Wi-Fi connection has been demonstrated.
+**Do not use station builds 1–5.** Builds 1–2 lack the full Ethernet interface state. Build 3 corrected that overlap, and build 5 discovered networks and associated with an access point on an A8000. A kernel panic followed during receive delivery. The driver now allocates the per-CPU input queue before registering the interface.
 
-Use the **mt7921u-11.1-amd64-test-kit** artifact only from a successful build with the QEMU scan check. GitHub requires sign-in and retains artifacts for seven days. Both kernels are experimental. Keep the stock kernel and boot menu intact.
+Use the **mt7921u-11.1-amd64-test-kit** artifact only from a successful build that passes the QEMU queued EAPOL delivery test. GitHub requires sign-in and retains artifacts for seven days. Both kernels are experimental. Keep the stock kernel and boot menu intact.
 
 | Kernel | Expected behavior |
 |---|---|
@@ -32,7 +32,7 @@ For a Linux cross-build, run `sh tools/cross.sh /path/to/new-work-directory` on 
 * `sh tools/install-firmware.sh --check` verifies the uncompressed firmware pair without installing it.
 * `sh tests/run.sh` exercises the shared wire formats, real firmware metadata, modeled startup, radio configuration, scan, peer setup, TX/RX framing and error propagation. It injects an error at each of 471 simulated operations and exercises 50,000 randomized receive layouts.
 * `sh tests/kernel-usb.sh /path/to/netbsd-src` on x86-64 Linux uses GCC and the NetBSD headers. It links the driver translation unit to a scripted USB controller, simulates both IN pipes, and checks short reads, timeout, unplug and 316 injected failures through the firmware path.
-* After cross-building, `sh tests/vm-scan.sh /path/to/cross-workspace` modifies the disposable build tree and boots a separate test kernel in QEMU. Run it once per fresh workspace. It uses a synthetic interface, scripted command completions and a constructed RX descriptor. It checks interface activation, same-channel tuning, simulated firmware scan events and cancellation, rejection of a corrupt beacon and discovery of the expected SSID and channel in the NetBSD scan cache. No guest network access or physical USB device is used. The kernel in `out/` is copied before test injection.
+* After cross-building, `sh tests/vm-scan.sh /path/to/cross-workspace` modifies the disposable build tree and boots a separate test kernel in QEMU. Run it once per fresh workspace. It uses a synthetic interface, scripted command completions and a constructed RX descriptor. It checks interface activation, same-channel tuning, simulated firmware scan events and cancellation, rejection of a corrupt beacon discovery of the expected SSID and channel in the NetBSD scan cache, and delivery of a synthetic EAPOL frame through the per-CPU network queue. The test sets the associated state directly. It does not perform a WPA handshake. No guest network access or physical USB device is used. The kernel in `out/` is copied before test injection.
 
 The tests do not execute device firmware or prove RF behavior, WPA authentication, DHCP, throughput or real hot-unplug safety. Those checks require the physical adapter. Please include the first failing stage and scrubbed output from `sh tools/diagnose.sh` when reporting results.
 

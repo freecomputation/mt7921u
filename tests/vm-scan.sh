@@ -35,7 +35,7 @@ pid=$!
 trap 'kill "$pid" 2>/dev/null || true; tail -80 console.log' EXIT
 for n in $(seq 1 150); do
     sleep 1
-    if grep -q 'MTVM PASS: synthetic beacon in NetBSD scan cache' console.log; then exit 0; fi
+    if grep -q 'MTVM PASS: beacon and queued EAPOL delivery' console.log; then exit 0; fi
     if grep -q 'panic:' console.log || ! kill -0 "$pid"; then exit 1; fi
 done
 exit 1
