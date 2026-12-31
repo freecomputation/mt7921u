@@ -148,7 +148,7 @@ vm_recover(struct mt_softc *sc, uint8_t *record, size_t len)
 			panic("MTVM missing response");
 		mt_check_link(sc, now+2*hz);
 		if (sc->checking || sc->pending || ic->ic_bmiss_count)
-			panic("MTVM dropped responsive AP");
+			panic("MTVM dropped responsive AP round %u", i);
 	}
 	printf("MTVM 256 beacon/probe recoveries passed\n");
 }
@@ -244,7 +244,13 @@ mt_vm_test(void)
 	if (!ni || ni->ni_esslen != 4 || memcmp(ni->ni_essid, "mtvm", 4) ||
 	    ni->ni_chan != ic->ic_curchan)
 		panic("MTVM scan cache");
-	ieee80211_free_node(ni);
+	/* RX lookup uses the scan table even in station mode. Join
+	 * the exact held node, just as net80211 does on hardware.
+	 * sta_join consumes our reference and queues authentication. */
+	ic->ic_flags &= ~(IEEE80211_F_SCAN | IEEE80211_F_ASCAN);
+	if (!ieee80211_sta_join(ic, ni) || ic->ic_bss != ni ||
+	    !test.pending || test.target != IEEE80211_S_AUTH)
+		panic("MTVM join");
 	splx(s);
 	printf("MTVM beacon in NetBSD scan cache\n");
 
@@ -254,14 +260,14 @@ mt_vm_test(void)
 	if (!ifp->if_percpuq)
 		panic("MTVM no data receive queue");
 	ifp->_if_input = vm_input;
-	ic->ic_flags &= ~(IEEE80211_F_SCAN | IEEE80211_F_ASCAN);
-	ic->ic_state = IEEE80211_S_RUN;
-	memcpy(ic->ic_bss->ni_bssid, f+10, 6);
-	test.scanning = 0;
+	/* No AP exists to answer auth/assoc. Model their successful
+	 * completion on the selected node, then exercise RUN setup. */
+	ic->ic_state = IEEE80211_S_ASSOC;
 	ic->ic_bss->ni_associd = 0xc001;
-	ic->ic_bss->ni_chan = ic->ic_curchan;
-	ic->ic_bss->ni_esslen = 4;
-	memcpy(ic->ic_bss->ni_essid, "mtvm", 4);
+	mt_state(ic, IEEE80211_S_RUN, IEEE80211_FC0_SUBTYPE_ASSOC_RESP);
+	if (mt_transition(&test) || !test.linked || test.pending ||
+	    ic->ic_state != IEEE80211_S_RUN)
+		panic("MTVM association setup");
 	vm_recover(&test, record, sizeof(record));
 	vm_loss(&test, 10, 0);
 	vm_probe(&test);
