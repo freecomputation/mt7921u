@@ -1,6 +1,10 @@
 # mt7921u(4)
 
-Experimental native NetBSD USB Wi-Fi driver for the **NETGEAR Nighthawk A8000** (MediaTek MT7921AU, USB ID `0846:9060`). The target is NetBSD 11.1 on amd64. Hardware testing has reached association. WPA2 completion and IP connectivity remain unverified.
+Experimental native NetBSD USB Wi-Fi driver for the **NETGEAR Nighthawk A8000** (MediaTek MT7921AU, USB ID `0846:9060`). The target is NetBSD 11.1 on amd64. [Build 7](https://github.com/freecomputation/mt7921u/tree/baseline/build-7) is the working hardware baseline. A physical A8000 completed WPA2-Personal negotiation with CCMP on 2.4 GHz, obtained IPv4 connectivity and resolved a hostname. Both four-packet Internet ping tests succeeded and the route used mt7921u0. **The link repeatedly disconnected and reconnected.** These short tests establish basic connectivity only.
+
+The [original build](https://github.com/freecomputation/mt7921u/actions/runs/52951542260) used commit `d814ae4fcb1677fec524ababfb684baa0d08ca27`. Its station kernel SHA-256 is `32db8c6ab914724b563e0b9ce843d94c1e6997a7c5ac32d1eebaa1d81ae8d534`. [Download the original build 7 station kernel (.xz)](https://github.com/freecomputation/mt7921u/raw/81ceb802a0a2f4fda6809d0cf586234431a1103e/archive/netbsd.mt7921u7.xz) · [Rollback instructions](https://github.com/freecomputation/mt7921u/blob/81ceb802a0a2f4fda6809d0cf586234431a1103e/archive/README.md). The archive and source branches remain available after Actions artifacts expire. Rebuilds may differ because of kernel build metadata.
+
+**[Build 8](https://github.com/freecomputation/mt7921u/actions/runs/52957865036) is under test.** The [candidate branch](https://github.com/freecomputation/mt7921u/tree/test/link-recovery) probes the access point before rescanning on a firmware beacon-loss report. The cause of the hardware disconnects remains unconfirmed.
 
 **[Start with the two-stage test guide](TESTING.md)** · [Kernel builds](https://github.com/freecomputation/mt7921u/actions/workflows/kernel.yml) · [Source notes](SOURCES.md) · [Original plan](PLAN.md)
 
