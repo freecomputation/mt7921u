@@ -6,10 +6,11 @@ The station kernel uses a **US-only test profile**. Use a 2.4 GHz test AP set to
 
 ## Reading scan diagnostics
 
-With debug enabled, `dmesg | grep rxdiag | tail -3` summarizes receive records when the scan visits channel 1. Counts are cumulative. No SSIDs, addresses or frame contents are logged in these counters.
+With debug enabled, `dmesg | grep rxdiag | tail -4` summarizes receive records about every three seconds on any scan channel. Counts are cumulative. No SSIDs, addresses or frame contents are logged in these counters.
 
 - `usb` counts invalid transfer lengths. `other` counts non-frame records outside the firmware event path.
-- `desc` counts failed descriptor or frame layout checks. `large` counts frames beyond the receive buffer limit.
+- `done` counts matching firmware scan completions and `timeout` counts requests that exceeded one second. `fwbeacon` sums the beacon counts from matching firmware events. `action` counts frames with an action header.
+- `crc`, `security`, `translated`, `format` and `layout` split descriptor failures by checksum, security flags, hardware translation, length/aggregation errors and short or inconsistent layouts. `large` counts frames beyond the receive buffer limit.
 - `input` counts frames handed to net80211. `beacon` and `probe` identify beacon and probe response headers at that point. A frame can still be rejected by net80211.
 - The older `rx` count is taken before buffer allocation. `tx` reports successful USB submissions to the adapter and cannot confirm over-the-air delivery.
 
@@ -122,7 +123,7 @@ When sharing results, include the revision from REVISION if present, USB speed, 
 | No match | New USB device and driver lines, tested port |
 | Probe only | Endpoint list, chip, revision, first USB error |
 | Firmware failed | Stage, command, sequence number, event and stall counts |
-| No scan results | State and channel lines, RX count, AP channel and legacy-rate setting |
+| No scan results | Two pairs of rxdiag lines, AP channel and legacy-rate setting |
 | Authentication stalls | State sequence, TX/RX counts, redacted supplicant event and AP security mode |
 | DHCP fails | Whether WPA completed, interface counters and routing interface |
 

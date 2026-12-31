@@ -10,7 +10,7 @@ static const uint8_t ap[6] = {2, 2, 3, 4, 5, 6};
 
 struct model {
 	struct mt_bus bus;
-	unsigned aborts, beacon_enables;
+	unsigned scans, aborts, beacon_enables;
 	unsigned calls, fail, bytes, blocks, downloads, power, writes;
 	int warm, ready, acquired, released, skip, timeout, qsel, badchip;
 };
@@ -102,6 +102,15 @@ msg(void *arg, unsigned id, const void *data, size_t len, int wait)
 		m->bus.streams = 2;
 		memcpy(m->bus.mac, ap, 6);
 		break;
+	case MT_CE | 3:
+		assert(!wait && len == 1186 && p[0] == ++m->scans);
+		assert(!p[2] && p[3] == 1 && !p[5] && p[7] == 1);
+		assert(p[158] == 4 && p[159] == 1 && p[160] == 1);
+		assert(p[161] == m->scans && mt16(p+154) == 120);
+		assert(mt16(p+828) == 120 && mt16(p+156) >= 120);
+		for (unsigned j = 1110; j < 1116; j++)
+			assert(p[j] == 255);
+		break;
 	case MT_CE | 0x17:
 		assert(!wait && len == 4 && !mt32(p));
 		m->aborts++;
@@ -153,8 +162,10 @@ run(struct model *m)
 	TRY(mt_power(&m->bus));
 	TRY(mt_boot(&m->bus, regions));
 	TRY(mt_radio(&m->bus, 1));
-	for (unsigned i = 1; i <= 11; i++)
+	for (unsigned i = 1; i <= 11; i++) {
 		TRY(mt_channel(&m->bus, i, 1));
+		TRY(mt_scan_request(&m->bus, i, i));
+	}
 	TRY(mt_channel(&m->bus, 6, 0));
 	TRY(mt_bss(&m->bus, ap, 100, 1));
 	TRY(mt_station(&m->bus, ap, 0, 1));
@@ -170,6 +181,7 @@ test_model(void)
 	init(&m);
 	assert(run(&m) == 0 && m.released == 1 && !m.qsel);
 	assert(m.downloads == 5 && m.bytes == 92032+791648-0x15960);
+	assert(m.scans == 11);
 	assert(m.aborts == 1 && m.beacon_enables == MT_NCHAN);
 	unsigned count = m.calls;
 	printf("Cold start, scan and association model: %u operations, %u blocks\n",

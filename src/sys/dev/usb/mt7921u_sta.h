@@ -139,6 +139,30 @@ mt_channel(struct mt_bus *b, unsigned channel, int scan)
 	return b->msg(b->cookie, MT_CE | 0x0a, filter, sizeof(filter), 0);
 }
 
+/* MT7961 v1 scan command. Keep firmware and net80211 on the same
+ * channel so the scan cache can validate the DS channel element. */
+#define MT_SCAN_SIZE 1186
+static inline int
+mt_scan_request(struct mt_bus *b, uint8_t seq, unsigned ch)
+{
+	uint8_t r[MT_SCAN_SIZE] = {0};
+	if (!seq || seq > 127 || !ch || ch > MT_NCHAN)
+		return EINVAL;
+	b->stage = "passive firmware scan";
+	r[0] = seq;
+	r[3] = 1; /* wildcard, passive, no injected SSID */
+	r[7] = 1;
+	put16(r+154, 120);
+	put16(r+156, 300);
+	r[158] = 4; /* explicit channel list */
+	r[159] = 1;
+	r[160] = 1; /* 2.4 GHz */
+	r[161] = ch;
+	put16(r+828, 120);
+	memset(r+1110, 0xff, 6);
+	return b->msg(b->cookie, MT_CE | 3, r, sizeof(r), 0);
+}
+
 static inline int
 mt_radio(struct mt_bus *b, int on)
 {

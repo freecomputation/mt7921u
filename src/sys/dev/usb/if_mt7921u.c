@@ -44,7 +44,9 @@ struct mt_softc {
 	kmutex_t media_lock;
 	struct mbuf *rxhead, *rxtail;
 	unsigned queued, seq, waiting, generation;
-	unsigned scan_start;
+	unsigned scan_start, scan_channel, last_diag;
+	unsigned scan_seq, scan_wait, scan_done, scan_timeout, fw_beacons;
+	unsigned rx_crc, rx_sec, rx_trans, rx_format, rx_short, rx_action;
 	unsigned rx_usb_bad, rx_other, rx_desc_bad, rx_large, rx_input;
 	unsigned rx_beacons, rx_probes;
 	unsigned rx_events, rx_frames, tx_frames, rx_bad, stalls;
@@ -342,6 +344,16 @@ mt_receive(struct mt_softc *sc, const uint8_t *p, size_t n)
 
 	if (mt_type(p) == 7) {
 		sc->rx_events++;
+		/* SCAN_DONE uses a separate seven-bit sequence in the payload. */
+		if (n >= 36 && p[28] == 0x0d) {
+			if (n >= 48 && sc->scan_wait && p[36] == sc->scan_wait) {
+				sc->fw_beacons += mt32(p+44);
+				sc->scan_done++;
+				sc->scan_wait = 0;
+				wakeup(sc);
+			}
+			return;
+		}
 		if (n >= 36 && (p[28] == 0x13 ||
 		    ((p[30] & 4) && p[28] == 0x0c))) {
 			sc->beacon_loss = 1;
@@ -379,9 +391,21 @@ mt_receive(struct mt_softc *sc, const uint8_t *p, size_t n)
 	}
 	off = mt_rxoff(p, n, &rssi);
 	if (!off || n-off > MCLBYTES-4) {
-		if (!off)
+		if (!off) {
 			sc->rx_desc_bad++;
-		else
+			if (n < 24)
+				sc->rx_short++;
+			else if (mt32(p+4) & 0x08000000)
+				sc->rx_crc++;
+			else if (mt32(p+4) & 0x06000000)
+				sc->rx_sec++;
+			else if (mt32(p+8) & 0x2000)
+				sc->rx_trans++;
+			else if (mt32(p+8) & 0x03800000)
+				sc->rx_format++;
+			else
+				sc->rx_short++;
+		} else
 			sc->rx_large++;
 		sc->rx_bad++;
 		return;
@@ -582,6 +606,19 @@ mt_register(struct mt_softc *sc, const char *name)
 
 /* Snapshot node fields before a sleeping operation. Never retain a borrowed
  * node reference across a USB wait. */
+/* Only the worker issues scan commands. Invalidate the cookie before
+ * sleeping so a late completion cannot finish a subsequent scan. */
+static int
+mt_scan_cancel(struct mt_softc *sc)
+{
+	uint8_t cancel[4] = {0};
+	cancel[0] = sc->scan_wait;
+	sc->scan_wait = 0;
+	if (!cancel[0])
+		return 0;
+	return sc->bus.msg(sc->bus.cookie, MT_CE | 0x1b, cancel, 4, 0);
+}
+
 static int
 mt_transition(struct mt_softc *sc)
 {
@@ -600,21 +637,36 @@ mt_transition(struct mt_softc *sc)
 	memcpy(addr, ic->ic_bss->ni_bssid, 6);
 	splx(s);
 
-	if (sc->ec.ec_if.if_flags & IFF_DEBUG)
-		aprint_normal_dev(sc->dev, "state %d -> %d chan %u rx %u tx %u rejected %u\n",
-		    ic->ic_state, state, ch, sc->rx_frames, sc->tx_frames, sc->rx_bad);
-	if ((sc->ec.ec_if.if_flags & IFF_DEBUG) && ch == 1 &&
-	    state == IEEE80211_S_SCAN)
-		if_printf(&sc->ec.ec_if, "rxdiag usb %u other %u desc %u large %u input %u beacon %u probe %u\n",
-		    sc->rx_usb_bad, sc->rx_other, sc->rx_desc_bad, sc->rx_large,
-		    sc->rx_input, sc->rx_beacons, sc->rx_probes);
+	TRY(mt_scan_cancel(sc));
+	if (state != IEEE80211_S_SCAN || ic->ic_state != IEEE80211_S_SCAN)
+		sc->scan_channel = 0;
+	if ((sc->ec.ec_if.if_flags & IFF_DEBUG) &&
+	    (state != IEEE80211_S_SCAN || !sc->last_diag ||
+	    (unsigned)getticks() - sc->last_diag >= (unsigned)hz * 3)) {
+		sc->last_diag = getticks();
+		if_printf(&sc->ec.ec_if, "rxdiag chan %u done %u timeout %u fwbeacon %u input %u beacon %u probe %u action %u tx %u\n",
+		    ch, sc->scan_done, sc->scan_timeout, sc->fw_beacons,
+		    sc->rx_input, sc->rx_beacons, sc->rx_probes, sc->rx_action,
+		    sc->tx_frames);
+		if_printf(&sc->ec.ec_if, "rxdiag usb %u other %u crc %u security %u translated %u format %u layout %u large %u\n",
+		    sc->rx_usb_bad, sc->rx_other, sc->rx_crc, sc->rx_sec,
+		    sc->rx_trans, sc->rx_format, sc->rx_short, sc->rx_large);
+	}
 	if (state <= IEEE80211_S_AUTH && sc->linked) {
 		TRY(mt_station(&sc->bus, sc->peer, 0, 0));
 		TRY(mt_bss(&sc->bus, NULL, 0, 1));
 		sc->linked = 0;
 	}
 	if (state == IEEE80211_S_SCAN && ic->ic_state == IEEE80211_S_SCAN) {
-		TRY(mt_channel(&sc->bus, ch, 1));
+		if (!ch || ch > MT_NCHAN)
+			return EINVAL;
+		if (sc->scan_channel != ch) {
+			TRY(mt_channel(&sc->bus, ch, 1));
+			sc->scan_channel = ch;
+		}
+		sc->scan_seq = sc->scan_seq % 127 + 1;
+		sc->scan_wait = sc->scan_seq;
+		TRY(mt_scan_request(&sc->bus, sc->scan_seq, ch));
 		sc->scan_start = getticks();
 		sc->scanning = 1;
 	} else if (state == IEEE80211_S_AUTH || state == IEEE80211_S_RUN) {
@@ -625,9 +677,12 @@ mt_transition(struct mt_softc *sc)
 		sc->linked = 1;
 	}
 	s = splnet();
-	if (gen == sc->generation && !sc->dying)
+	if (gen == sc->generation && !sc->dying) {
+		/* Firmware owns this passive dwell. Do not queue a host probe. */
+		if (sc->scanning)
+			ic->ic_flags &= ~IEEE80211_F_ASCAN;
 		err = sc->newstate(ic, state, arg);
-	else
+	} else
 		sc->scanning = 0;
 	splx(s);
 	return err;
@@ -660,6 +715,8 @@ mt_input(struct mt_softc *sc, int discard)
 	if (ni) {
 		uint8_t rssi = *(mtod(m, uint8_t *) - 4);
 		sc->rx_input++;
+		if (*mtod(m, uint8_t *) == 0xd0)
+			sc->rx_action++;
 		if (*mtod(m, uint8_t *) == IEEE80211_FC0_SUBTYPE_BEACON)
 			sc->rx_beacons++;
 		if (*mtod(m, uint8_t *) == IEEE80211_FC0_SUBTYPE_PROBE_RESP)
@@ -743,6 +800,8 @@ mt_service(struct mt_softc *sc)
 	while (!sc->dying && !sc->fatal) {
 		active = (ifp->if_flags & IFF_RUNNING) != 0;
 		if (active != sc->running) {
+			TRY(mt_scan_cancel(sc));
+			sc->scan_channel = 0;
 			if (!active && sc->linked) {
 				TRY(mt_station(&sc->bus, sc->peer, 0, 0));
 				sc->linked = 0;
@@ -762,7 +821,14 @@ mt_service(struct mt_softc *sc)
 		}
 		worked = mt_input(sc, !active);
 		if (active && sc->scanning &&
-		    (unsigned)getticks() - sc->scan_start >= (unsigned)mstohz(200)) {
+		    (unsigned)getticks() - sc->scan_start >=
+		    (unsigned)mstohz(sc->scan_wait ? 1000 : 200)) {
+			if (sc->scan_wait) {
+				sc->scan_timeout++;
+				TRY(mt_scan_cancel(sc));
+				if (sc->pending || !sc->scanning)
+					continue;
+			}
 			sc->scanning = 0;
 			s = splnet();
 			ieee80211_next_scan(&sc->ic);
