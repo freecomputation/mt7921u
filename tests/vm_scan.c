@@ -43,6 +43,42 @@ vm_input(struct ifnet *ifp, struct mbuf *m)
 	vm_delivered++;
 }
 
+static void
+vm_tx(struct mt_softc *sc)
+{
+	struct mbuf *m, *tail;
+	struct ieee80211_node *ni;
+	uint8_t data[18] = {0};
+	uint8_t out[36];
+	int s;
+
+	memcpy(data, sc->ic.ic_bss->ni_bssid, 6);
+	memcpy(data+6, sc->bus.mac, 6);
+	memcpy(data+12, "\x88\x8e\x02\x01\x00\x00", 6);
+	MGETHDR(m, M_DONTWAIT, MT_DATA);
+	MGET(tail, M_DONTWAIT, MT_DATA);
+	if (!m || !tail)
+		panic("MTVM tx mbufs");
+	m->m_next = tail;
+	m->m_pkthdr.len = sizeof(data);
+	m->m_len = 5;
+	tail->m_len = sizeof(data)-5;
+	memcpy(mtod(m, void *), data, 5);
+	memcpy(mtod(tail, void *), data+5, sizeof(data)-5);
+	s = splnet();
+	m = mt_encap(sc, m, &ni);
+	if (!m || !ni || m->m_pkthdr.len != sizeof(out))
+		panic("MTVM split header");
+	m_copydata(m, 0, sizeof(out), out);
+	if (out[0] != 8 || out[1] != IEEE80211_FC1_DIR_TODS ||
+	    memcmp(out+4, data, 6) || memcmp(out+10, data+6, 6) ||
+	    memcmp(out+30, data+12, 6))
+		panic("MTVM tx EAPOL frame");
+	ieee80211_free_node(ni);
+	m_freem(m);
+	splx(s);
+}
+
 void mt_vm_test(void);
 void
 mt_vm_test(void)
@@ -164,5 +200,6 @@ mt_vm_test(void)
 		(void)tsleep(&test, PWAIT, "mtvmrx", MAX(1, hz/50));
 	if (vm_delivered != 1)
 		panic("MTVM EAPOL delivery");
-	printf("MTVM PASS: beacon and queued EAPOL delivery\n");
+	vm_tx(&test);
+	printf("MTVM PASS: beacon, queued EAPOL and split TX header\n");
 }

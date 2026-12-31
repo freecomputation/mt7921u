@@ -732,6 +732,33 @@ mt_input(struct mt_softc *sc, int discard)
 	return 1;
 }
 
+/* ieee80211_encap accesses the complete Ethernet header in the first
+ * mbuf. Both pullup and encapsulation consume the chain on failure.
+ * The caller releases any node reference, even when encapsulation fails. */
+static struct mbuf *
+mt_encap(struct mt_softc *sc, struct mbuf *m, struct ieee80211_node **np)
+{
+	struct ieee80211com *ic = &sc->ic;
+
+	*np = NULL;
+	if (m->m_pkthdr.len < ETHER_HDR_LEN) {
+		m_freem(m);
+		return NULL;
+	}
+	if (m->m_len < ETHER_HDR_LEN) {
+		m = m_pullup(m, ETHER_HDR_LEN);
+		if (!m)
+			return NULL;
+	}
+	*np = ieee80211_find_txnode(ic, mtod(m, const uint8_t *));
+	if (!*np) {
+		m_freem(m);
+		return NULL;
+	}
+	bpf_mtap(ic->ic_ifp, m, BPF_D_OUT);
+	return ieee80211_encap(ic, m, *np);
+}
+
 static int
 mt_output(struct mt_softc *sc)
 {
@@ -751,15 +778,7 @@ mt_output(struct mt_softc *sc)
 	} else if (ic->ic_state == IEEE80211_S_RUN) {
 		IFQ_DEQUEUE(&ifp->if_snd, m);
 		if (m) {
-			uint8_t dst[6];
-			if (m->m_pkthdr.len < ETHER_HDR_LEN)
-				goto done;
-			m_copydata(m, 0, 6, dst);
-			ni = ieee80211_find_txnode(ic, dst);
-			if (!ni)
-				goto done;
-			bpf_mtap(ifp, m, BPF_D_OUT);
-			m = ieee80211_encap(ic, m, ni);
+			m = mt_encap(sc, m, &ni);
 			if (!m)
 				goto done;
 		}
