@@ -112,6 +112,24 @@ netstat -in
 
 Require COMPLETED, an IPv4 lease and a route through mt7921u0. Ping the router's actual LAN address. Test a DNS lookup, then copy a file to and from a LAN host and compare SHA-256 digests. Verify another interface is not carrying the test traffic. Do not evaluate speed against the AXE3000 label. The initial TX rate is deliberately fixed at 1 Mb/s.
 
+### Check link stability
+
+Keep the supplicant running and enable debug when bringing the interface up. On a second console, after verifying the route uses mt7921u0, check the local gateway over five minutes. Replace GATEWAY with the address on the gateway line.
+
+```sh
+route -n get 1.1.1.1
+ping -q -c 300 GATEWAY
+route -n get 1.1.1.1
+dmesg | grep 'mt7921u0: linkdiag' | tail -30
+```
+
+If the gateway does not answer ICMP, use a reachable test host. Record loss and each supplicant disconnect even if connectivity returns. Repeat after five minutes of idle time. A short run cannot establish long-term stability.
+
+- `firmware beacon miss, probing AP` starts a check. `AP responded` means net80211 saw evidence of the link during the check.
+- `AP silent after probe` means the check timed out. At the default threshold, look for a transition to scan (state 1).
+- `RUN ->` records a state request with cumulative received deauthentication and disassociation counts. A request alone does not identify the cause. `ioctl ... reset` indicates that a configuration request triggered reinitialization.
+- If the connection drops, save the nearby diagnostic lines and the supplicant reason code with identifying information removed. Do not share your Wi-Fi configuration or a raw core dump.
+
 ## 5. Stop and recover
 
 Stop the test supplicant with Ctrl-C, run `ifconfig mt7921u0 -debug down` and unplug the device. Reboot normally to use your unchanged original kernel. If a test kernel hangs, restart without the adapter and select the stock kernel. A failure that says to reconnect requires unplugging the adapter. Avoid suspend during the first test.
