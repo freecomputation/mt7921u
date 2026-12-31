@@ -19,7 +19,12 @@ TX uses a fixed 1 Mb/s CCK rate. Use a test AP that permits that rate. The stati
 
 ## Connection stability
 
-**[Build 9](https://github.com/freecomputation/mt7921u/actions/runs/52960764480) passed the NetBSD VM tests and an initial physical A8000 connectivity test.** WPA2-CCMP negotiation completed and all 60 Internet pings returned, with 0% loss and an average round trip of 11.19 ms. No reconnect appeared in the visible supplicant log. Long-term stability remains unverified.
+**[Build 9](https://github.com/freecomputation/mt7921u/actions/runs/52960764480) passed the NetBSD VM tests and two physical A8000 connectivity tests.** WPA2-CCMP negotiation completed. No reconnect appeared in the visible supplicant log. Long-term stability remains unverified.
+
+| Internet ping test | Replies | Packet loss | Average round trip |
+|---|---:|---:|---:|
+| One minute | 60/60 | 0% | 11.19 ms |
+| Five minutes | 300/300 | 0% | 11.03 ms |
 
  Build 8 failed because the simulated station used a different node from the scan cache. Build 9 corrected the test to join the scanned node. The driver is identical in those two builds. The instrumented kernel passed on 1, 2 and 4 virtual CPUs with 768 simulated recoveries in total, plus silent-AP rescans on each boot. These tests cannot verify radio stability.
 
