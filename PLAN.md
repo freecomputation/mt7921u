@@ -1,6 +1,6 @@
 # mt7921u(4) for NetBSD — engineering plan
 
-**Status · research only · 31 December 2026.** No driver, build, or hardware result yet. The first useful release must carry traffic through a NETGEAR Nighthawk A8000 on NetBSD/amd64 using the base system's wireless tools. A successful probe, scan or association alone is insufficient.
+**Original engineering plan · 31 December 2026.** See [README.md](README.md) for implementation status and [TESTING.md](TESTING.md) for the current procedure. The first useful release must carry traffic through a NETGEAR Nighthawk A8000 on NetBSD/amd64 using the base system's wireless tools. A successful probe, scan or association alone is insufficient.
 
 ## Identity and scope
 

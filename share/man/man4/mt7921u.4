@@ -1,0 +1,63 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 31, 2026
+.Dt MT7921U 4
+.Os
+.Sh NAME
+.Nm mt7921u
+.Nd experimental MediaTek MT7921AU USB wireless interface
+.Sh SYNOPSIS
+.Cd "mt7921u* at uhub? port ? configuration ? interface ? flags 1"
+.Sh DESCRIPTION
+The
+.Nm
+driver targets the NETGEAR A8000 with USB ID 0846:9060.
+It matches a vendor-specific USB interface with two bulk IN and
+six bulk OUT endpoints.
+.Pp
+The default and flags 1 perform a read-only probe.
+The driver reads the chip ID and revision twice.
+No network interface is registered in this mode.
+.Pp
+Exactly flags 2 selects the US station test profile.
+The driver loads a device patch and RAM firmware, reads the factory
+address and capabilities, and attaches a network interface.
+It supports testing on channels 1 through 11 with 20 MHz bandwidth.
+The initial implementation uses fixed 1 Mb/s CCK transmission and
+delegates WPA2-PSK and CCMP to
+.Xr wpa_supplicant 8
+and the kernel wireless stack.
+No firmware is written to persistent storage on the adapter.
+.Pp
+The
+.Cm debug
+flag of
+.Xr ifconfig 8
+enables state transition and frame counts.
+.Sh FILES
+.Bl -tag -width indent
+.It Pa /libdata/firmware/mt7921u/WIFI_MT7961_patch_mcu_1_2_hdr.bin
+MediaTek patch image.
+.It Pa /libdata/firmware/mt7921u/WIFI_RAM_CODE_MT7961_1.bin
+MediaTek runtime image.
+.El
+.Sh DIAGNOSTICS
+.Bl -tag -width indent
+.It Dq read-only probe passed
+The register values were stable and the chip ID matched.
+.It Dq firmware ready
+The adapter replied to the capability query and the interface was registered.
+.It Dq unplug and reconnect
+The worker stopped on an error.
+Record the first error before reconnecting.
+.El
+.Sh LIMITATIONS
+The driver is experimental.
+Only the specified firmware pair and US channel set are targeted.
+No 5 or 6 GHz, HT, VHT, HE, WPA3, AP, monitor mode, hardware cryptography,
+rate adaptation or reliable suspend and resume support is claimed.
+.Sh SEE ALSO
+.Xr usb 4 ,
+.Xr ifconfig 8 ,
+.Xr usbdevs 8 ,
+.Xr wlanctl 8 ,
+.Xr wpa_supplicant 8
