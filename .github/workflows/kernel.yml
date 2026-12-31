@@ -1,0 +1,27 @@
+name: NetBSD 11.1 amd64 kernels
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/**'
+      - 'tools/cross.sh'
+      - 'tools/overlay.sh'
+      - '.github/workflows/kernel.yml'
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build probe and station kernels
+        run: tools/cross.sh "$RUNNER_TEMP/netbsd"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netbsd-11.1-amd64-mt7921u
+          path: ${{ runner.temp }}/netbsd/out/
+          if-no-files-found: error
+          retention-days: 7
