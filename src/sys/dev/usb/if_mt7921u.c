@@ -1,0 +1,782 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* NETGEAR A8000, MediaTek MT7921AU USB WLAN. */
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/device.h>
+#include <sys/kernel.h>
+#include <sys/socket.h>
+#include <sys/mbuf.h>
+#include <sys/callout.h>
+#include <sys/kthread.h>
+#include <sys/proc.h>
+#include <sys/bus.h>
+#include <net/if.h>
+#include <net/if_ether.h>
+#include <net/if_media.h>
+#include <net80211/ieee80211_var.h>
+#include <dev/firmload.h>
+#include <dev/usb/usb.h>
+#include <dev/usb/usbdi.h>
+#include <dev/usb/usbdi_util.h>
+#include <sys/sockio.h>
+#include <sys/pmf.h>
+#include <net/bpf.h>
+#include <sys/kmem.h>
+#include "mt7921u_sta.h"
+
+#define MT_RXMAX 16384
+#define MT_RXQ 32
+#define MT_PROBE 1
+#define MT_US 2
+
+struct mt_softc {
+	device_t dev;
+	struct usbd_device *usb;
+	struct usbd_interface *iface;
+	struct mt_ep ep;
+	struct mt_bus bus;
+	struct usbd_pipe *pipe[4];
+	struct usbd_xfer *xfer[4];
+	lwp_t *thread;
+	struct ifnet ifp;
+	struct ieee80211com ic;
+	int (*newstate)(struct ieee80211com *, enum ieee80211_state, int);
+	kmutex_t media_lock;
+	struct mbuf *rxhead, *rxtail;
+	unsigned queued, seq, waiting, generation;
+	unsigned scan_start;
+	int response, dying, registered, running, fatal;
+	int pending, arg, scanning, linked;
+	enum ieee80211_state target;
+	uint8_t peer[6];
+};
+
+static int mt_match(device_t, cfdata_t, void *);
+static void mt_attach(device_t, device_t, void *);
+static int mt_detach(device_t, int);
+static int mt_activate(device_t, enum devact);
+static void mt_worker(void *);
+static void mt_mount(device_t);
+static void mt_start(struct ifnet *);
+static void mt_stop(struct ifnet *, int);
+static int mt_msg(void *, unsigned, const void *, size_t, int);
+static void mt_rxeof(struct usbd_xfer *, void *, usbd_status);
+
+CFATTACH_DECL_NEW(mt7921u, sizeof(struct mt_softc), mt_match, mt_attach,
+    mt_detach, mt_activate);
+
+static int
+mt_layout(struct usbd_interface *iface, struct mt_ep *ep)
+{
+	usb_interface_descriptor_t *id = usbd_get_interface_descriptor(iface);
+	usb_endpoint_descriptor_t *ed;
+	unsigned i;
+
+	if (id == NULL)
+		return ENXIO;
+	for (i = 0; i < id->bNumEndpoints; i++) {
+		ed = usbd_interface2endpoint_descriptor(iface, i);
+		if (!ed)
+			return EINVAL;
+		if (UE_GET_XFERTYPE(ed->bmAttributes) != UE_BULK)
+			continue;
+		TRY(mt_ep_add(ep, ed->bEndpointAddress,
+		    UE_GET_SIZE(UGETW(ed->wMaxPacketSize))));
+	}
+	return ep->nin == 2 && ep->nout == 6 ? 0 : ENXIO;
+}
+
+static int
+mt_match(device_t parent, cfdata_t cf, void *aux)
+{
+	struct usbif_attach_arg *ua = aux;
+	struct mt_ep ep = {0};
+
+	if (!mt_match_id(ua->uiaa_vendor, ua->uiaa_product, ua->uiaa_class,
+	    ua->uiaa_subclass, ua->uiaa_proto) ||
+	    mt_layout(ua->uiaa_iface, &ep))
+		return UMATCH_NONE;
+	return UMATCH_VENDOR_PRODUCT_CONF_IFACE;
+}
+
+static int
+mt_control(void *cookie, uint8_t type, uint8_t code, uint16_t value,
+    uint16_t index, void *data, int len)
+{
+	struct mt_softc *sc = cookie;
+	usb_device_request_t req;
+	usbd_status status;
+	int actual = 0;
+
+	if (sc->dying)
+		return ENXIO;
+	req.bmRequestType = type;
+	req.bRequest = code;
+	USETW(req.wValue, value);
+	USETW(req.wIndex, index);
+	USETW(req.wLength, len);
+	status = usbd_do_request_flags(sc->usb, &req, data, 0, &actual, 1000);
+	if (status || actual != len) {
+		aprint_error_dev(sc->dev, "request %02x at %04x%04x: %s, %d/%d\n",
+		    code, value, index, usbd_errstr(status), actual, len);
+		return EIO;
+	}
+	return 0;
+}
+
+static void
+mt_delay(unsigned ms)
+{
+	(void)kpause("mtwait", false, MAX(1, mstohz(ms)), NULL);
+}
+
+static void
+mt_attach(device_t parent, device_t self, void *aux)
+{
+	struct mt_softc *sc = device_private(self);
+	struct usbif_attach_arg *ua = aux;
+	unsigned i;
+	uint32_t chip = 0, rev = 0;
+	int error;
+
+	sc->dev = self;
+	sc->usb = ua->uiaa_device;
+	sc->iface = ua->uiaa_iface;
+	sc->bus.cookie = sc;
+	sc->bus.ctrl = mt_control;
+	sc->bus.msg = mt_msg;
+	sc->bus.wait_ms = mt_delay;
+	aprint_naive("\n");
+	aprint_normal(": NETGEAR A8000 (0846:9060), interface %d\n",
+	    ua->uiaa_ifaceno);
+	if (mt_layout(sc->iface, &sc->ep))
+		return;
+	aprint_normal_dev(self, "bulk endpoints");
+	for (i = 0; i < 8; i++)
+		aprint_normal(" %02x", sc->ep.addr[i]);
+	aprint_normal("\n");
+	error = mt_identify(&sc->bus, &chip, &rev);
+	aprint_normal_dev(self, "chip 0x%08x revision 0x%08x\n", chip, rev);
+	if (error) {
+		aprint_error_dev(self, "identity check failed (%d)\n", error);
+		return;
+	}
+	if (device_cfdata(self)->cf_flags != MT_US) {
+		aprint_normal_dev(self, "read-only probe passed\n");
+		return;
+	}
+	config_mountroot(self, mt_mount);
+}
+
+static void
+mt_mount(device_t self)
+{
+	struct mt_softc *sc = device_private(self);
+	if (!sc->dying && kthread_create(PRI_NONE, KTHREAD_MUSTJOIN | KTHREAD_TS,
+	    NULL, mt_worker, sc, &sc->thread, "%s", device_xname(self)))
+		aprint_error_dev(self, "worker creation failed\n");
+}
+
+static int
+mt_load(const char *name, size_t len, uint8_t **data)
+{
+	firmware_handle_t fh;
+	int err;
+	TRY(firmware_open("mt7921u", name, &fh));
+	if (firmware_get_size(fh) != (off_t)len)
+		err = EINVAL;
+	else if ((*data = firmware_malloc(len)) == NULL)
+		err = ENOMEM;
+	else
+		err = firmware_read(fh, 0, *data, len);
+	firmware_close(fh);
+	return err;
+}
+
+static int
+mt_submit(struct mt_softc *sc, struct usbd_xfer *x)
+{
+	usbd_status status;
+	if (sc->dying || sc->fatal)
+		return ENXIO;
+	usbd_setup_xfer(x, sc, usbd_get_buffer(x), MT_RXMAX,
+	    USBD_SHORT_XFER_OK, 0, mt_rxeof);
+	status = usbd_transfer(x);
+	return status == USBD_IN_PROGRESS || status == USBD_NORMAL_COMPLETION ?
+	    0 : EIO;
+}
+
+static int
+mt_open(struct mt_softc *sc)
+{
+	unsigned i;
+	sc->bus.stage = "USB pipes";
+	for (i = 0; i < 4; i++) {
+		if (sc->dying || usbd_open_pipe(sc->iface, sc->ep.addr[i],
+		    USBD_EXCLUSIVE_USE, &sc->pipe[i]))
+			return EIO;
+		TRY(usbd_create_xfer(sc->pipe[i], i < 2 ? MT_RXMAX : MT_BUF,
+		    0, 0, &sc->xfer[i]));
+	}
+	TRY(mt_submit(sc, sc->xfer[0]));
+	return mt_submit(sc, sc->xfer[1]);
+}
+
+static void
+mt_close(struct mt_softc *sc)
+{
+	int i;
+	for (i = 3; i >= 0; i--) {
+		if (sc->pipe[i])
+			usbd_abort_pipe(sc->pipe[i]);
+		if (sc->xfer[i]) {
+			usbd_destroy_xfer(sc->xfer[i]);
+			sc->xfer[i] = NULL;
+		}
+		if (sc->pipe[i]) {
+			usbd_close_pipe(sc->pipe[i]);
+			sc->pipe[i] = NULL;
+		}
+	}
+}
+
+static int
+mt_firmware(struct mt_softc *sc)
+{
+	struct mt_region r[5];
+	uint8_t *patch = NULL, *ram = NULL;
+	int err;
+	sc->bus.stage = MT_PATCH;
+	err = mt_load(MT_PATCH, MT_PATCH_LEN, &patch);
+	if (!err) {
+		sc->bus.stage = MT_RAM;
+		err = mt_load(MT_RAM, MT_RAM_LEN, &ram);
+	}
+	if (!err) {
+		sc->bus.stage = "firmware validation";
+		err = mt_images(patch, MT_PATCH_LEN, ram, MT_RAM_LEN, r);
+	}
+	if (!err)
+		err = mt_power(&sc->bus);
+	if (!err)
+		err = mt_open(sc);
+	if (!err)
+		err = mt_boot(&sc->bus, r);
+	if (patch)
+		firmware_free(patch, MT_PATCH_LEN);
+	if (ram)
+		firmware_free(ram, MT_RAM_LEN);
+	return err;
+}
+
+/* The worker owns both OUT transfers. RX callbacks never wait on it. */
+static int
+mt_out(struct mt_softc *sc, struct usbd_xfer *x, size_t n)
+{
+	usbd_status status;
+	uint32_t len;
+	if (!n || sc->dying || sc->fatal)
+		return EIO;
+	usbd_setup_xfer(x, sc, usbd_get_buffer(x), n, 0, 1500, NULL);
+	status = usbd_sync_transfer(x);
+	usbd_get_xfer_status(x, NULL, NULL, &len, NULL);
+	if (status || len != n) {
+		aprint_error_dev(sc->dev, "bulk OUT %s (%u/%zu)\n",
+		    usbd_errstr(status), len, n);
+		return EIO;
+	}
+	return 0;
+}
+
+static int
+mt_msg(void *cookie, unsigned cmd, const void *data, size_t len, int wait)
+{
+	struct mt_softc *sc = cookie;
+	struct usbd_xfer *x = sc->xfer[cmd == MT_SCATTER ? 3 : 2];
+	unsigned start;
+	int err, s;
+	size_t n;
+
+	sc->seq = sc->seq % 15 + 1;
+	n = mt_command(usbd_get_buffer(x), cmd, sc->seq, data, len);
+	s = splusb();
+	sc->response = EINPROGRESS;
+	sc->waiting = wait ? cmd : 0;
+	splx(s);
+	err = mt_out(sc, x, n);
+	start = getticks();
+	s = splusb();
+	while (!err && wait && sc->response == EINPROGRESS &&
+	    !sc->dying && !sc->fatal) {
+		if ((unsigned)getticks() - start >= (unsigned)hz*3) {
+			err = ETIMEDOUT;
+			break;
+		}
+		(void)tsleep(&sc->response, PWAIT, "mtmcu", MAX(1,hz/10));
+	}
+	if (!err && wait)
+		err = sc->response == EINPROGRESS ? ENXIO : sc->response;
+	sc->waiting = 0;
+	splx(s);
+	if (err && !sc->dying)
+		aprint_error_dev(sc->dev, "MCU command %#x seq %u failed (%d)\n",
+		    cmd, sc->seq, err);
+	return err;
+}
+
+static void
+mt_receive(struct mt_softc *sc, const uint8_t *p, size_t n)
+{
+	struct mbuf *m;
+	size_t off;
+	uint8_t rssi;
+	int result;
+
+	if (mt_type(p) == 7) {
+		if (!sc->waiting)
+			return;
+		result = mt_reply(p, n, sc->waiting, sc->seq);
+		if (result == EAGAIN)
+			return;
+		if (!result) {
+			sc->bus.status = p[32];
+			if (sc->waiting == MT_CAP)
+				result = mt_caps(p+36, n-36, sc->bus.mac,
+				    &sc->bus.streams);
+		}
+		sc->waiting = 0;
+		sc->response = result;
+		wakeup(&sc->response);
+		return;
+	}
+	if (!sc->running || sc->queued >= MT_RXQ)
+		return;
+	off = mt_rxoff(p, n, &rssi);
+	if (!off || n-off > MCLBYTES-4)
+		return;
+	MGETHDR(m, M_DONTWAIT, MT_DATA);
+	if (!m)
+		return;
+	MCLGET(m, M_DONTWAIT);
+	if (!(m->m_flags & M_EXT)) {
+		m_freem(m);
+		return;
+	}
+	/* Store signal in four bytes of private headroom until dequeue. */
+	*mtod(m, uint8_t *) = rssi;
+	m->m_data += 4;
+	m->m_pkthdr.len = m->m_len = n-off;
+	memcpy(mtod(m, void *), p+off, n-off);
+	m_set_rcvif(m, &sc->ifp);
+	m->m_nextpkt = NULL;
+	if (sc->rxtail)
+		sc->rxtail->m_nextpkt = m;
+	else
+		sc->rxhead = m;
+	sc->rxtail = m;
+	sc->queued++;
+	wakeup(sc);
+}
+
+static void
+mt_rxeof(struct usbd_xfer *x, void *arg, usbd_status status)
+{
+	struct mt_softc *sc = arg;
+	uint32_t n;
+	uint8_t *p = usbd_get_buffer(x);
+	if (sc->dying || sc->fatal || status == USBD_CANCELLED)
+		return;
+	if (status == USBD_NORMAL_COMPLETION) {
+		usbd_get_xfer_status(x, NULL, NULL, &n, NULL);
+		if (n >= 4 && mt16(p) >= 4 && mt16(p) <= n)
+			mt_receive(sc, p, mt16(p));
+	} else if (status == USBD_STALLED)
+		usbd_clear_endpoint_stall_async(sc->pipe[x == sc->xfer[0] ? 0 : 1]);
+	else
+		sc->fatal = EIO;
+	if (sc->fatal || mt_submit(sc, x)) {
+		sc->fatal = EIO;
+		wakeup(sc);
+		wakeup(&sc->response);
+	}
+}
+
+static void
+mt_start(struct ifnet *ifp)
+{
+	wakeup(ifp->if_softc);
+}
+
+static void
+mt_watchdog(struct ifnet *ifp)
+{
+	struct mt_softc *sc = ifp->if_softc;
+	ifp->if_timer = 0;
+	if (!sc->dying && (ifp->if_flags & IFF_RUNNING))
+		ieee80211_watchdog(&sc->ic);
+}
+
+static int
+mt_state(struct ieee80211com *ic, enum ieee80211_state state, int arg)
+{
+	struct mt_softc *sc = ic->ic_ifp->if_softc;
+	sc->generation++;
+	sc->scanning = 0;
+	sc->target = state;
+	sc->arg = arg;
+	sc->pending = 1;
+	wakeup(sc);
+	return 0;
+}
+
+static void
+mt_stop(struct ifnet *ifp, int disable)
+{
+	struct mt_softc *sc = ifp->if_softc;
+	ifp->if_flags &= ~(IFF_RUNNING | IFF_OACTIVE);
+	ifp->if_timer = 0;
+	sc->generation++;
+	sc->pending = sc->scanning = 0;
+	if (sc->ic.ic_state != IEEE80211_S_INIT)
+		(void)sc->newstate(&sc->ic, IEEE80211_S_INIT, -1);
+	wakeup(sc);
+}
+
+static int
+mt_init(struct ifnet *ifp)
+{
+	struct mt_softc *sc = ifp->if_softc;
+	if (sc->dying || sc->fatal)
+		return ENXIO;
+	if (sc->ic.ic_opmode != IEEE80211_M_STA)
+		return EOPNOTSUPP;
+	if (ifp->if_flags & IFF_RUNNING)
+		mt_stop(ifp, 0);
+	ifp->if_flags |= IFF_RUNNING;
+	return mt_state(&sc->ic, IEEE80211_S_SCAN, -1);
+}
+
+static int
+mt_media(struct ifnet *ifp)
+{
+	int err = ieee80211_media_change(ifp);
+	if (err == ENETRESET)
+		return (ifp->if_flags & IFF_RUNNING) ? mt_init(ifp) : 0;
+	return err;
+}
+
+static int
+mt_ioctl(struct ifnet *ifp, u_long cmd, void *data)
+{
+	struct mt_softc *sc = ifp->if_softc;
+	int err, s;
+
+	if (sc->dying)
+		return ENXIO;
+	s = splnet();
+	switch (cmd) {
+	case SIOCSIFFLAGS:
+		err = ifioctl_common(ifp, cmd, data);
+		if (!err) {
+			if (!(ifp->if_flags & IFF_UP))
+				mt_stop(ifp, 1);
+			else if (!(ifp->if_flags & IFF_RUNNING))
+				err = mt_init(ifp);
+		}
+		break;
+	case SIOCADDMULTI:
+	case SIOCDELMULTI:
+		err = ether_ioctl(ifp, cmd, data);
+		if (err == ENETRESET)
+			err = 0;
+		break;
+	default:
+		err = ieee80211_ioctl(&sc->ic, cmd, data);
+		break;
+	}
+	if (err == ENETRESET)
+		err = (ifp->if_flags & IFF_RUNNING) ? mt_init(ifp) : 0;
+	splx(s);
+	return err;
+}
+
+static void
+mt_register(struct mt_softc *sc)
+{
+	struct ifnet *ifp = &sc->ifp;
+	struct ieee80211com *ic = &sc->ic;
+	unsigned i;
+
+	ic->ic_ifp = ifp;
+	memcpy(ic->ic_myaddr, sc->bus.mac, 6);
+	ic->ic_phytype = IEEE80211_T_OFDM;
+	ic->ic_opmode = IEEE80211_M_STA;
+	ic->ic_state = IEEE80211_S_INIT;
+	/* No hardware cipher caps. net80211 handles CCMP in software. */
+	ic->ic_caps = IEEE80211_C_WPA | IEEE80211_C_SHPREAMBLE;
+	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
+	ic->ic_sup_rates[IEEE80211_MODE_11G] = ieee80211_std_rateset_11g;
+	for (i = 1; i <= MT_NCHAN; i++) {
+		ic->ic_channels[i].ic_freq = ieee80211_ieee2mhz(i, IEEE80211_CHAN_2GHZ);
+		ic->ic_channels[i].ic_flags = IEEE80211_CHAN_2GHZ |
+		    IEEE80211_CHAN_CCK | IEEE80211_CHAN_OFDM | IEEE80211_CHAN_DYN;
+	}
+	ifp->if_softc = sc;
+	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
+	ifp->if_init = mt_init;
+	ifp->if_start = mt_start;
+	ifp->if_stop = mt_stop;
+	ifp->if_ioctl = mt_ioctl;
+	ifp->if_watchdog = mt_watchdog;
+	IFQ_SET_READY(&ifp->if_snd);
+	strlcpy(ifp->if_xname, device_xname(sc->dev), IFNAMSIZ);
+	if_initialize(ifp);
+	ieee80211_ifattach(ic);
+	sc->newstate = ic->ic_newstate;
+	ic->ic_newstate = mt_state;
+	mutex_init(&sc->media_lock, MUTEX_DEFAULT, IPL_SOFTUSB);
+	ieee80211_media_init_with_lock(ic, mt_media, ieee80211_media_status,
+	    &sc->media_lock);
+	if_register(ifp);
+	sc->registered = 1;
+	aprint_normal_dev(sc->dev, "firmware ready, %u streams, US channels 1-11\n",
+	    sc->bus.streams);
+}
+
+/* Snapshot node fields before a sleeping operation. Never retain a borrowed
+ * node reference across a USB wait. */
+static int
+mt_transition(struct mt_softc *sc)
+{
+	struct ieee80211com *ic = &sc->ic;
+	enum ieee80211_state state = sc->target;
+	int arg = sc->arg, s, err = 0;
+	unsigned gen = sc->generation, ch = 0, aid, interval;
+	uint8_t addr[6];
+
+	sc->pending = 0;
+	s = splnet();
+	if (ic->ic_curchan && ic->ic_curchan != IEEE80211_CHAN_ANYC)
+		ch = ieee80211_chan2ieee(ic, ic->ic_curchan);
+	aid = IEEE80211_NODE_AID(ic->ic_bss);
+	interval = ic->ic_bss->ni_intval;
+	memcpy(addr, ic->ic_bss->ni_bssid, 6);
+	splx(s);
+
+	if (state <= IEEE80211_S_AUTH && sc->linked) {
+		TRY(mt_station(&sc->bus, sc->peer, 0, 0));
+		TRY(mt_bss(&sc->bus, NULL, 0, 1));
+		sc->linked = 0;
+	}
+	if (state == IEEE80211_S_SCAN && ic->ic_state == IEEE80211_S_SCAN) {
+		TRY(mt_channel(&sc->bus, ch, 1));
+		sc->scan_start = getticks();
+		sc->scanning = 1;
+	} else if (state == IEEE80211_S_AUTH || state == IEEE80211_S_RUN) {
+		TRY(mt_channel(&sc->bus, ch, 0));
+		TRY(mt_bss(&sc->bus, addr, interval, 1));
+		TRY(mt_station(&sc->bus, addr, state == IEEE80211_S_RUN ? aid : 0, 1));
+		memcpy(sc->peer, addr, 6);
+		sc->linked = 1;
+	}
+	s = splnet();
+	if (gen == sc->generation && !sc->dying)
+		err = sc->newstate(ic, state, arg);
+	else
+		sc->scanning = 0;
+	splx(s);
+	return err;
+}
+
+static int
+mt_input(struct mt_softc *sc, int discard)
+{
+	struct ieee80211com *ic = &sc->ic;
+	struct ieee80211_node *ni;
+	struct mbuf *m;
+	int s = splusb();
+
+	m = sc->rxhead;
+	if (m) {
+		sc->rxhead = m->m_nextpkt;
+		m->m_nextpkt = NULL;
+		if (!--sc->queued)
+			sc->rxtail = NULL;
+	}
+	splx(s);
+	if (!m)
+		return 0;
+	if (discard) {
+		m_freem(m);
+		return 1;
+	}
+	s = splnet();
+	ni = ieee80211_find_rxnode(ic, mtod(m, struct ieee80211_frame_min *));
+	if (ni) {
+		uint8_t rssi = *(mtod(m, uint8_t *) - 4);
+		ieee80211_input(ic, m, ni, rssi, 0);
+		ieee80211_free_node(ni);
+	} else
+		m_freem(m);
+	splx(s);
+	return 1;
+}
+
+static int
+mt_output(struct mt_softc *sc)
+{
+	struct ifnet *ifp = &sc->ifp;
+	struct ieee80211com *ic = &sc->ic;
+	struct ieee80211_node *ni = NULL;
+	struct mbuf *m;
+	struct usbd_xfer *x = sc->xfer[3];
+	uint8_t *buf = usbd_get_buffer(x);
+	size_t n = 0;
+	int s = splnet();
+
+	IF_DEQUEUE(&ic->ic_mgtq, m);
+	if (m) {
+		ni = M_GETCTX(m, struct ieee80211_node *);
+		M_CLEARCTX(m);
+	} else if (ic->ic_state == IEEE80211_S_RUN) {
+		IFQ_DEQUEUE(&ifp->if_snd, m);
+		if (m) {
+			uint8_t dst[6];
+			if (m->m_pkthdr.len < ETHER_HDR_LEN)
+				goto done;
+			m_copydata(m, 0, 6, dst);
+			ni = ieee80211_find_txnode(ic, dst);
+			if (!ni)
+				goto done;
+			bpf_mtap(ifp, m, BPF_D_OUT);
+			m = ieee80211_encap(ic, m, ni);
+			if (!m)
+				goto done;
+		}
+	}
+	if (!m) {
+		splx(s);
+		return 0;
+	}
+	if (!ni || m->m_len < 24)
+		goto done;
+	if ((mtod(m, uint8_t *)[1] & IEEE80211_FC1_WEP) &&
+	    !ieee80211_crypto_encap(ic, ni, m))
+		goto done;
+	if (m->m_pkthdr.len <= MT_BUF-76) {
+		m_copydata(m, 0, m->m_pkthdr.len, buf+68);
+		n = mt_txdesc(buf, m->m_pkthdr.len, sc->linked);
+	}
+done:
+	if (ni)
+		ieee80211_free_node(ni);
+	if (m)
+		m_freem(m);
+	splx(s);
+	if (n && !mt_out(sc, x, n))
+		if_statinc(ifp, if_opackets);
+	else {
+		if_statinc(ifp, if_oerrors);
+		if (n)
+			sc->fatal = EIO;
+	}
+	return 1;
+}
+
+static int
+mt_service(struct mt_softc *sc)
+{
+	struct ifnet *ifp = &sc->ifp;
+	int active, worked, s;
+
+	while (!sc->dying && !sc->fatal) {
+		active = (ifp->if_flags & IFF_RUNNING) != 0;
+		if (active != sc->running) {
+			if (!active && sc->linked) {
+				TRY(mt_station(&sc->bus, sc->peer, 0, 0));
+				sc->linked = 0;
+			}
+			TRY(mt_radio(&sc->bus, active));
+			sc->running = active;
+			continue;
+		}
+		if (active && sc->pending) {
+			TRY(mt_transition(sc));
+			continue;
+		}
+		worked = mt_input(sc, !active);
+		if (active && sc->scanning &&
+		    (unsigned)getticks() - sc->scan_start >= (unsigned)mstohz(200)) {
+			sc->scanning = 0;
+			s = splnet();
+			ieee80211_next_scan(&sc->ic);
+			splx(s);
+			continue;
+		}
+		if (active && !sc->pending)
+			worked |= mt_output(sc);
+		if (!worked)
+			(void)tsleep(sc, PWAIT, "mtidle", MAX(1,hz/20));
+	}
+	return sc->fatal;
+}
+
+static void
+mt_worker(void *arg)
+{
+	struct mt_softc *sc = arg;
+	int err = mt_firmware(sc);
+	if (!err && !sc->dying && !sc->fatal) {
+		mt_register(sc);
+		err = mt_service(sc);
+	}
+	if (err && !sc->dying) {
+		sc->fatal = err;
+		aprint_error_dev(sc->dev, "%s failed (%d), unplug and reconnect\n",
+		    sc->bus.stage, err);
+		if (sc->registered)
+			mt_stop(&sc->ifp, 1);
+	}
+	kthread_exit(0);
+}
+
+static void
+mt_cancel(struct mt_softc *sc)
+{
+	sc->dying = 1;
+	wakeup(sc);
+	wakeup(&sc->response);
+}
+
+static int
+mt_activate(device_t self, enum devact act)
+{
+	struct mt_softc *sc = device_private(self);
+	if (act != DVACT_DEACTIVATE)
+		return EOPNOTSUPP;
+	mt_cancel(sc);
+	if (sc->registered)
+		if_deactivate(&sc->ifp);
+	return 0;
+}
+
+static int
+mt_detach(device_t self, int flags)
+{
+	struct mt_softc *sc = device_private(self);
+	mt_cancel(sc);
+	/* OUT and control waits have deadlines. Join before destroying the
+	 * transfers since the worker can still be opening a pipe. */
+	if (sc->thread)
+		kthread_join(sc->thread);
+	mt_close(sc);
+	while (mt_input(sc, 1))
+		continue;
+	if (sc->registered) {
+		mt_stop(&sc->ifp, 1);
+		ieee80211_ifdetach(&sc->ic);
+		if_detach(&sc->ifp);
+		mutex_destroy(&sc->media_lock);
+	}
+	return 0;
+}

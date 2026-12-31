@@ -1,0 +1,3 @@
+include "arch/amd64/conf/GENERIC"
+ident "MT7921UPROBE"
+mt7921u* at uhub? port ? configuration ? interface ? flags 1
