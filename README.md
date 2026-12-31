@@ -19,7 +19,9 @@ TX uses a fixed 1 Mb/s CCK rate. Use a test AP that permits that rate. The stati
 
 ## Connection stability
 
-**[Build 9](https://github.com/freecomputation/mt7921u/actions/runs/52960764480) passed the NetBSD VM tests and awaits physical A8000 testing.** Build 8 failed because the simulated station used a different node from the scan cache. Build 9 corrected the test to join the scanned node. The driver is identical in those two builds. The instrumented kernel passed on 1, 2 and 4 virtual CPUs with 768 simulated recoveries in total, plus silent-AP rescans on each boot. These tests cannot verify radio stability.
+**[Build 9](https://github.com/freecomputation/mt7921u/actions/runs/52960764480) passed the NetBSD VM tests and an initial physical A8000 connectivity test.** WPA2-CCMP negotiation completed and all 60 Internet pings returned, with 0% loss and an average round trip of 11.19 ms. No reconnect appeared in the visible supplicant log. Long-term stability remains unverified.
+
+ Build 8 failed because the simulated station used a different node from the scan cache. Build 9 corrected the test to join the scanned node. The driver is identical in those two builds. The instrumented kernel passed on 1, 2 and 4 virtual CPUs with 768 simulated recoveries in total, plus silent-AP rescans on each boot. These tests cannot verify radio stability.
 
 Station kernel SHA-256 for [the tested revision](https://github.com/freecomputation/mt7921u/commit/f8164d02615b75963954ecafb1429e8aa0d46dba) is `84cc3ae29cdc362bb06f273215f98cd12bfed96394b1d7905e7f1145949c2145`. Existing build 7 testers can keep the same firmware. Stage the new station kernel separately as `/netbsd.mt7921u9` and use `boot netbsd.mt7921u9` at the boot prompt. Keep both the stock kernel and build 7.
 
