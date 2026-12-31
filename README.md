@@ -4,7 +4,7 @@ Experimental native NetBSD USB Wi-Fi driver for the **NETGEAR Nighthawk A8000** 
 
 The [original build](https://github.com/freecomputation/mt7921u/actions/runs/52951542260) used commit `d814ae4fcb1677fec524ababfb684baa0d08ca27`. Its station kernel SHA-256 is `32db8c6ab914724b563e0b9ce843d94c1e6997a7c5ac32d1eebaa1d81ae8d534`. [Download the original build 7 station kernel (.xz)](https://github.com/freecomputation/mt7921u/raw/81ceb802a0a2f4fda6809d0cf586234431a1103e/archive/netbsd.mt7921u7.xz) · [Rollback instructions](https://github.com/freecomputation/mt7921u/blob/81ceb802a0a2f4fda6809d0cf586234431a1103e/archive/README.md). The archive and source branches remain available after Actions artifacts expire. Rebuilds may differ because of kernel build metadata.
 
-**[Build 8](https://github.com/freecomputation/mt7921u/actions/runs/52957865036) is under test.** The [candidate branch](https://github.com/freecomputation/mt7921u/tree/test/link-recovery) probes the access point before rescanning on a firmware beacon-loss report. The cause of the hardware disconnects remains unconfirmed.
+**[Build 9](https://github.com/freecomputation/mt7921u/actions/runs/52960764480) is under test.** Build 8 failed the VM check and produced no test kit. Build 9 corrects the simulated station setup to use the scanned node. The [candidate branch](https://github.com/freecomputation/mt7921u/tree/test/link-recovery) probes the access point before rescanning on a firmware beacon-loss report. The cause of the hardware disconnects remains unconfirmed.
 
 **[Start with the two-stage test guide](TESTING.md)** · [Kernel builds](https://github.com/freecomputation/mt7921u/actions/workflows/kernel.yml) · [Source notes](SOURCES.md) · [Original plan](PLAN.md)
 
