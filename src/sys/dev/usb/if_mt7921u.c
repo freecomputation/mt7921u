@@ -37,7 +37,8 @@ struct mt_softc {
 	struct usbd_pipe *pipe[4];
 	struct usbd_xfer *xfer[4];
 	lwp_t *thread;
-	struct ifnet ifp;
+	/* ether_ifattach and multicast ioctls require the full ethercom. */
+	struct ethercom ec;
 	struct ieee80211com ic;
 	int (*newstate)(struct ieee80211com *, enum ieee80211_state, int);
 	kmutex_t media_lock;
@@ -51,6 +52,9 @@ struct mt_softc {
 	enum ieee80211_state target;
 	uint8_t peer[6];
 };
+
+CTASSERT(__builtin_offsetof(struct mt_softc, ic) >=
+    __builtin_offsetof(struct mt_softc, ec.ec_if) + sizeof(struct ethercom));
 
 static int mt_match(device_t, cfdata_t, void *);
 static void mt_attach(device_t, device_t, void *);
@@ -386,7 +390,7 @@ mt_receive(struct mt_softc *sc, const uint8_t *p, size_t n)
 	m->m_data += 4;
 	m->m_pkthdr.len = m->m_len = n-off;
 	memcpy(mtod(m, void *), p+off, n-off);
-	m_set_rcvif(m, &sc->ifp);
+	m_set_rcvif(m, &sc->ec.ec_if);
 	m->m_nextpkt = NULL;
 	if (sc->rxtail)
 		sc->rxtail->m_nextpkt = m;
@@ -524,7 +528,7 @@ mt_ioctl(struct ifnet *ifp, u_long cmd, void *data)
 static void
 mt_register(struct mt_softc *sc)
 {
-	struct ifnet *ifp = &sc->ifp;
+	struct ifnet *ifp = &sc->ec.ec_if;
 	struct ieee80211com *ic = &sc->ic;
 	unsigned i;
 
@@ -584,7 +588,7 @@ mt_transition(struct mt_softc *sc)
 	memcpy(addr, ic->ic_bss->ni_bssid, 6);
 	splx(s);
 
-	if (sc->ifp.if_flags & IFF_DEBUG)
+	if (sc->ec.ec_if.if_flags & IFF_DEBUG)
 		aprint_normal_dev(sc->dev, "state %d -> %d chan %u rx %u tx %u rejected %u\n",
 		    ic->ic_state, state, ch, sc->rx_frames, sc->tx_frames, sc->rx_bad);
 	if (state <= IEEE80211_S_AUTH && sc->linked) {
@@ -649,7 +653,7 @@ mt_input(struct mt_softc *sc, int discard)
 static int
 mt_output(struct mt_softc *sc)
 {
-	struct ifnet *ifp = &sc->ifp;
+	struct ifnet *ifp = &sc->ec.ec_if;
 	struct ieee80211com *ic = &sc->ic;
 	struct ieee80211_node *ni = NULL;
 	struct mbuf *m;
@@ -711,7 +715,7 @@ done:
 static int
 mt_service(struct mt_softc *sc)
 {
-	struct ifnet *ifp = &sc->ifp;
+	struct ifnet *ifp = &sc->ec.ec_if;
 	int active, worked, s;
 
 	while (!sc->dying && !sc->fatal) {
@@ -767,7 +771,7 @@ mt_worker(void *arg)
 		aprint_error_dev(sc->dev, "%s failed (%d), events %u stalls %u, unplug and reconnect\n",
 		    sc->bus.stage, err, sc->rx_events, sc->stalls);
 		if (sc->registered)
-			mt_stop(&sc->ifp, 1);
+			mt_stop(&sc->ec.ec_if, 1);
 	}
 	kthread_exit(0);
 }
@@ -788,7 +792,7 @@ mt_activate(device_t self, enum devact act)
 		return EOPNOTSUPP;
 	mt_cancel(sc);
 	if (sc->registered)
-		if_deactivate(&sc->ifp);
+		if_deactivate(&sc->ec.ec_if);
 	return 0;
 }
 
@@ -807,9 +811,9 @@ mt_detach(device_t self, int flags)
 	while (mt_input(sc, 1))
 		continue;
 	if (sc->registered) {
-		mt_stop(&sc->ifp, 1);
+		mt_stop(&sc->ec.ec_if, 1);
 		ieee80211_ifdetach(&sc->ic);
-		if_detach(&sc->ifp);
+		if_detach(&sc->ec.ec_if);
 		mutex_destroy(&sc->media_lock);
 	}
 	return 0;
