@@ -4,6 +4,10 @@ Experimental native NetBSD USB Wi-Fi driver for the **NETGEAR Nighthawk A8000** 
 
 **[Start with the two-stage test guide](TESTING.md)** · [Kernel builds](https://github.com/freecomputation/mt7921u/actions/workflows/kernel.yml) · [Source notes](SOURCES.md) · [Original plan](PLAN.md)
 
+[Download the verified NetBSD 11.1 amd64 kit](https://github.com/freecomputation/mt7921u/actions/runs/52920340355/artifacts/18312501062) from [run 2](https://github.com/freecomputation/mt7921u/actions/runs/52920340355). GitHub requires sign-in and retains the artifact for seven days. Build revision `495c223c1ff6fd8519b4023757649108ad4549df`. Archive SHA-256 is `d1431948c7fccb90ba5f17e0e831bb4e9ddfa0bb475a0d1662d213b2fc70065b`.
+
+Both NetBSD 11.1 kernels compiled and linked. The downloaded archive, both kernels and both firmware files passed checksum verification. Inspection of the compiled configuration confirmed flag 1 in the probe and flag 2 in the station kernel. Neither kernel has been booted on the target laptop.
+
 Use the artifact named **mt7921u-11.1-amd64-test-kit** from a successful build. Skip run 1, which predates the firmware build-record fix. The kit includes two alternate kernels and the paired firmware. Neither replaces the installed kernel or changes the boot menu.
 
 | Kernel | Expected behavior |
