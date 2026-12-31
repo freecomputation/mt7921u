@@ -4,9 +4,18 @@ Use a local console. Save your work first. An experimental kernel can hang or pa
 
 The station kernel uses a **US-only test profile**. Use a 2.4 GHz test AP set to 20 MHz on channel 1, 6 or 11 with legacy 802.11b/g rates enabled, including 1 Mb/s. Choose WPA2-Personal with AES/CCMP. Avoid WPA3-only, mandatory protected management frames and band steering for this test. Do not change your main network's security settings.
 
+## Reading scan diagnostics
+
+With debug enabled, `dmesg | grep rxdiag | tail -3` summarizes receive records when the scan visits channel 1. Counts are cumulative. No SSIDs, addresses or frame contents are logged in these counters.
+
+- `usb` counts invalid transfer lengths. `other` counts non-frame records outside the firmware event path.
+- `desc` counts failed descriptor or frame layout checks. `large` counts frames beyond the receive buffer limit.
+- `input` counts frames handed to net80211. `beacon` and `probe` identify beacon and probe response headers at that point. A frame can still be rejected by net80211.
+- The older `rx` count is taken before buffer allocation. `tx` reports successful USB submissions to the adapter and cannot confirm over-the-air delivery.
+
 ## 1. Prepare the offline kit
 
-First check `uname -srm`. The expected output is `NetBSD 11.1 amd64`. On a connected machine download the test artifact from the [kernel builds](https://github.com/freecomputation/mt7921u/actions/workflows/kernel.yml). Use the **mt7921u-11.1-amd64-test-kit** artifact from a successful run, not the older kernel-only artifact. GitHub may require sign-in. Extract it before transferring it by USB if your NetBSD computer has no unzip tool. Bring a copy of this guide with you.
+First check `uname -srm`. The expected output is `NetBSD 11.1 amd64`. On a connected machine download the test artifact from the [kernel builds](https://github.com/freecomputation/mt7921u/actions/workflows/kernel.yml). Use the **mt7921u-11.1-amd64-test-kit** artifact from a successful run that passed the QEMU scan check. Avoid builds 1–3. GitHub may require sign-in. Extract it before transferring it by USB if your NetBSD computer has no unzip tool. Bring a copy of this guide with you.
 
 If the artifact has expired, use the [native build instructions](README.md#build-from-source). Both methods produce a directory with two kernels, SHA256, firmware/ and tools/.
 

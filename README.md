@@ -1,21 +1,19 @@
 # mt7921u(4)
 
-Experimental native NetBSD USB Wi-Fi driver for the **NETGEAR Nighthawk A8000** (MediaTek MT7921AU, USB ID `0846:9060`). The target is NetBSD 11.1 on amd64. Hardware operation remains unverified.
+Experimental native NetBSD USB Wi-Fi driver for the **NETGEAR Nighthawk A8000** (MediaTek MT7921AU, USB ID `0846:9060`). The target is NetBSD 11.1 on amd64. Hardware testing has reached channel scanning. Association and data transfer remain unverified.
 
 **[Start with the two-stage test guide](TESTING.md)** · [Kernel builds](https://github.com/freecomputation/mt7921u/actions/workflows/kernel.yml) · [Source notes](SOURCES.md) · [Original plan](PLAN.md)
 
-[Download the verified NetBSD 11.1 amd64 kit](https://github.com/freecomputation/mt7921u/actions/runs/52920340355/artifacts/18312501062) from [run 2](https://github.com/freecomputation/mt7921u/actions/runs/52920340355). GitHub requires sign-in and retains the artifact for seven days. Build revision `495c223c1ff6fd8519b4023757649108ad4549df`. Archive SHA-256 is `d1431948c7fccb90ba5f17e0e831bb4e9ddfa0bb475a0d1662d213b2fc70065b`.
+**Do not run the station kernels from builds 1 or 2.** Interface activation froze a test machine. Build 3 corrected an overlap between Ethernet multicast state and the wireless interface pointer. On the physical A8000, the probe identified chip 0x7961 and the station kernel loaded firmware and scanned channels without reproducing that freeze. The scan list stayed empty. No Wi-Fi connection has been demonstrated.
 
-Both NetBSD 11.1 kernels compiled and linked. The downloaded archive, both kernels and both firmware files passed checksum verification. Inspection of the compiled configuration confirmed flag 1 in the probe and flag 2 in the station kernel. Neither kernel has been booted on the target laptop.
-
-Use the artifact named **mt7921u-11.1-amd64-test-kit** from a successful build. Skip run 1, which predates the firmware build-record fix. The kit includes two alternate kernels and the paired firmware. Neither replaces the installed kernel or changes the boot menu.
+Use the **mt7921u-11.1-amd64-test-kit** artifact only from a successful build with the QEMU scan check. GitHub requires sign-in and retains artifacts for seven days. Both kernels are experimental. Keep the stock kernel and boot menu intact.
 
 | Kernel | Expected behavior |
 |---|---|
 | netbsd.mt7921u-probe | Match only the expected vendor interface, enumerate endpoints and read chip ID and revision twice. No device writes or network interface. |
 | netbsd.mt7921u | Load firmware, read factory capabilities and attach mt7921u0. Test US 2.4 GHz channels 1–11 with 20 MHz bandwidth, legacy b/g and WPA2-Personal using net80211 software CCMP. |
 
-This is a first hardware trial. TX uses a fixed 1 Mb/s CCK rate. Use a test AP that permits that rate. The station profile is for US testing only. No 5 or 6 GHz, 802.11n/ac/ax, WPA3, AP mode, rate adaptation, confirmed radio acknowledgements or reliable suspend/resume yet. A fatal transport error requires reconnecting the adapter.
+TX uses a fixed 1 Mb/s CCK rate. Use a test AP that permits that rate. The station profile is for US testing only. No 5 or 6 GHz, 802.11n/ac/ax, WPA3, AP mode, rate adaptation, confirmed radio acknowledgements or reliable suspend/resume yet. A fatal transport error requires reconnecting the adapter.
 
 ## Build from source
 
@@ -32,8 +30,9 @@ For a Linux cross-build, run `sh tools/cross.sh /path/to/new-work-directory` on 
 ## Tests and limitations
 
 * `sh tools/install-firmware.sh --check` verifies the uncompressed firmware pair without installing it.
-* `sh tests/run.sh` exercises the shared wire formats, real firmware metadata, modeled startup, radio configuration, scan, peer setup, TX/RX framing and error propagation. It injects an error at each of 448 simulated operations and exercises 50,000 randomized receive layouts.
+* `sh tests/run.sh` exercises the shared wire formats, real firmware metadata, modeled startup, radio configuration, scan, peer setup, TX/RX framing and error propagation. It injects an error at each of 460 simulated operations and exercises 50,000 randomized receive layouts.
 * `sh tests/kernel-usb.sh /path/to/netbsd-src` on x86-64 Linux uses GCC and the NetBSD headers. It links the driver translation unit to a scripted USB controller, simulates both IN pipes, and checks short reads, timeout, unplug and 316 injected failures through the firmware path.
+* After cross-building, `sh tests/vm-scan.sh /path/to/cross-workspace` modifies the disposable build tree and boots a separate test kernel in QEMU. Run it once per fresh workspace. It uses a synthetic interface, scripted command completions and a constructed RX descriptor. It checks interface activation, rejection of a corrupt beacon and discovery of the expected SSID and channel in the NetBSD scan cache. No guest network access or physical USB device is used. The kernel in `out/` is copied before test injection.
 
 The tests do not execute device firmware or prove RF behavior, WPA authentication, DHCP, throughput or real hot-unplug safety. Those checks require the physical adapter. Please include the first failing stage and scrubbed output from `sh tools/diagnose.sh` when reporting results.
 
